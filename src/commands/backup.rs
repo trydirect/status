@@ -204,12 +204,18 @@ impl BackupPlan {
 // Command envelope
 // ---------------------------------------------------------------------------
 
-/// Deserialization shape of the `backup` command params. `run_id` is required
-/// (the correlation key for `backup_run`); a command without it is rejected.
+/// Deserialization shape of the `backup` command params.
+///
+/// `run_id` is required for `dump` (the correlation key for `backup_run`).
+/// `restore` accepts a missing `run_id` for now: Stacker's
+/// `restore_command_params` omits it (stacker `src/services/backup.rs:113-118`)
+/// — check relaxed 2026-11-30 and tracked in `BUGS.md` ("`backup` restore
+/// commands arrive without `run_id`"); restore must become strict again once
+/// Stacker sends the id (FEATURES.md §1).
 #[derive(Debug, Deserialize)]
 struct RawBackupCommand {
     action: BackupAction,
-    run_id: i32,
+    run_id: Option<i32>,
     plan: Value,
     /// Optional execution deadline in seconds. Fallbacks (in order): the
     /// `COMMAND_TIMEOUT_SECS` env, then [`DEFAULT_BACKUP_TIMEOUT_SECS`].
@@ -223,7 +229,7 @@ struct RawBackupCommand {
 #[serde(try_from = "RawBackupCommand")]
 pub struct BackupCommand {
     pub action: BackupAction,
-    pub run_id: i32,
+    pub run_id: Option<i32>,
     pub plan: BackupPlan,
     pub timeout: Option<u64>,
     pub deployment_hash: String,
@@ -233,10 +239,15 @@ impl TryFrom<RawBackupCommand> for BackupCommand {
     type Error = String;
 
     fn try_from(raw: RawBackupCommand) -> Result<Self, String> {
-        if raw.run_id <= 0 {
-            return Err(
-                "run_id is required and must be a positive integer (backup_run.id)".to_string(),
-            );
+        if let Some(run_id) = raw.run_id {
+            if run_id <= 0 {
+                return Err("run_id must be a positive integer (backup_run.id)".to_string());
+            }
+        }
+        // A dump must carry run_id; a restore may omit it for now (see
+        // RawBackupCommand / BUGS.md).
+        if raw.action == BackupAction::Dump && raw.run_id.is_none() {
+            return Err("run_id is required for dump commands (backup_run.id)".to_string());
         }
         let plan = match raw.action {
             BackupAction::Dump => {
@@ -285,8 +296,15 @@ impl BackupCommand {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.run_id <= 0 {
-            bail!("run_id is required and must be a positive integer (backup_run.id)");
+        if let Some(run_id) = self.run_id {
+            if run_id <= 0 {
+                bail!("run_id must be a positive integer (backup_run.id)");
+            }
+        }
+        // A dump must carry run_id; a restore may omit it for now (see
+        // RawBackupCommand / BUGS.md).
+        if self.action == BackupAction::Dump && self.run_id.is_none() {
+            bail!("run_id is required for dump commands (backup_run.id)");
         }
         Ok(())
     }
@@ -869,9 +887,15 @@ fn extract_remote_file_id(body: &str, filename: &str) -> String {
     filename.to_string()
 }
 
-/// Agent-generated archive filename for a run: `run-<run_id>-<utc timestamp>`.
-fn backup_filename(run_id: i32) -> String {
-    format!("run-{}-{}", run_id, Utc::now().format("%Y%m%dT%H%M%SZ"))
+/// Agent-generated archive filename: `run-<run_id>-<utc timestamp>`. A
+/// restore command may carry no `run_id` (BUGS.md), so those fall back to
+/// `restore-<utc timestamp>`.
+fn backup_filename(run_id: Option<i32>) -> String {
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+    match run_id {
+        Some(run_id) => format!("run-{}-{}", run_id, stamp),
+        None => format!("restore-{}", stamp),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,12 +1299,21 @@ pub async fn handle_backup(
     let deadline = Duration::from_secs(data.timeout_secs());
 
     info!(
-        run_id = data.run_id,
+        run_id = ?data.run_id,
         action = data.action.as_str(),
         filename = %filename,
         timeout_secs = deadline.as_secs(),
         "backup command started"
     );
+    if data.run_id.is_none() {
+        // Journal-level marker (BUGS.md "`backup` restore commands arrive
+        // without `run_id`"): without run_id the report cannot be correlated
+        // to a backup_run, so a restore can never be marked "restored".
+        warn!(
+            action = data.action.as_str(),
+            "backup command carries no run_id: its report cannot be correlated to a backup_run (Stacker gap tracked in BUGS.md)"
+        );
+    }
 
     let env = PlanEnv::from_process(filename, data.plan.auth().clone());
 
@@ -1291,7 +1324,7 @@ pub async fn handle_backup(
     };
 
     info!(
-        run_id = data.run_id,
+        run_id = ?data.run_id,
         action = data.action.as_str(),
         status = %report.status,
         size_bytes = report.size_bytes,
@@ -1301,9 +1334,11 @@ pub async fn handle_backup(
     let mut body = json!({
         "type": "backup",
         "action": data.action.as_str(),
-        "run_id": data.run_id,
         "size_bytes": report.size_bytes,
     });
+    if let Some(run_id) = data.run_id {
+        body["run_id"] = json!(run_id);
+    }
     if let Some(checksum) = &report.checksum {
         body["checksum"] = json!(checksum);
     }
@@ -1395,7 +1430,7 @@ mod tests {
         match parsed {
             Some(StackerCommand::Backup(cmd)) => {
                 assert_eq!(cmd.action, BackupAction::Dump);
-                assert_eq!(cmd.run_id, 123);
+                assert_eq!(cmd.run_id, Some(123));
                 match &cmd.plan {
                     BackupPlan::Dump(plan) => {
                         assert_eq!(plan.argv.len(), 6);
@@ -1441,7 +1476,35 @@ mod tests {
     }
 
     #[test]
-    fn rejects_command_without_run_id() {
+    fn restore_without_run_id_is_accepted_for_now() {
+        // Relaxed check (2026-11-30, tracked in BUGS.md): Stacker's
+        // restore_command_params omits run_id today; restore must become
+        // strict again once Stacker sends the id (FEATURES.md §1).
+        let params = json!({
+            "action": "restore",
+            "plan": {
+                "argv": ["docker","exec","-i","shop-postgres-1","pg_restore","--clean"],
+                "download": {
+                    "url": "https://api.example/upload/files/f-1",
+                    "auth": {"type": "bearer", "token_env": "BACKUP_TOKEN"},
+                    "headers": []
+                }
+            }
+        });
+        let parsed = parse_stacker_command(&agent_command(params)).unwrap();
+        match parsed {
+            Some(StackerCommand::Backup(cmd)) => {
+                assert_eq!(cmd.action, BackupAction::Restore);
+                assert_eq!(cmd.run_id, None);
+            }
+            other => panic!("expected backup command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn rejects_dump_command_without_run_id() {
+        // A dump is rejected without run_id: it is the correlation key for
+        // the backup_run row (FEATURES.md §1).
         let params = json!({
             "action": "dump",
             "plan": {
@@ -1701,7 +1764,14 @@ mod tests {
 
     #[test]
     fn backup_filename_carries_the_run_id() {
-        let name = backup_filename(42);
+        let name = backup_filename(Some(42));
         assert!(name.starts_with("run-42-"), "unexpected filename: {}", name);
+        // A restore may carry no run_id (BUGS.md) — the name still works.
+        let name = backup_filename(None);
+        assert!(
+            name.starts_with("restore-"),
+            "unexpected filename: {}",
+            name
+        );
     }
 }
