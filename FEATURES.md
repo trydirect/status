@@ -222,12 +222,14 @@ in `tests/backup_command.rs` (7). Both feature configurations pass
 1. **Restore commands are queued without `run_id`.** `restore_command_params`
    (`stacker/src/services/backup.rs:113-118`) builds
    `{"action":"restore","plan":…}` only, while the contract types
-   `BackupCommand.run_id` as required. The agent rejects such commands (per §1
-   above), so **restore will fail end-to-end until Stacker sends the id of the
-   run being restored**. The report handler correlates `backup_run` through
-   `command.parameters.run_id` (`stacker/src/routes/agent/report.rs:313-347`)
-   and the BDD fixture expects "the run is marked 'restored'" — both need that
-   id in the restore envelope too.
+   `BackupCommand.run_id` as required. **Deviation from §1 (2026-11-30):** the
+   agent requires `run_id` for `dump` only; a `restore` without it executes
+   (warn-logged) and its report omits `run_id`. This keeps restore working
+   today, but the report cannot be correlated to a `backup_run`
+   (`stacker/src/routes/agent/report.rs:313-347`), so a restored run can never
+   be marked "restored". Tracked in `BUGS.md` ("`backup` restore commands
+   arrive without `run_id`") with the revert checklist; restore becomes strict
+   per §1 once Stacker sends the id of the run being restored.
 2. **`status: "timeout"` maps to *Completed* on Stacker** unless `errors` is
    non-empty: `stacker/src/routes/agent/report.rs:75-90` classifies only
    `"failed"` or a non-empty `errors` list as Failed. The agent therefore

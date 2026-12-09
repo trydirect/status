@@ -342,6 +342,51 @@ async fn restore_streams_the_download_into_the_process_and_reports_bytes() {
 }
 
 #[tokio::test]
+async fn restore_without_run_id_is_accepted_and_reported_without_it() {
+    // Relaxed check (2026-11-30, tracked in BUGS.md): Stacker's
+    // restore_command_params omits run_id today, so a restore without it must
+    // still execute — and its report must not invent one.
+    let _guard = env_lock().await;
+
+    let mut server = mockito::Server::new_async().await;
+    let download_mock = server
+        .mock("GET", "/upload/files/f-2")
+        .with_status(200)
+        .with_body("RESTORED")
+        .expect(1)
+        .create_async()
+        .await;
+
+    let params = json!({
+        "action": "restore",
+        "timeout": 60,
+        "plan": {
+            "argv": ["cat"],
+            "download": {
+                "url": format!("{}/upload/files/f-2", server.url()),
+                "auth": {"type": "none"},
+                "headers": []
+            }
+        }
+    });
+    let cmd = parse_backup(params);
+    assert_eq!(cmd.run_id, None);
+    let result = backup::handle_backup(&agent_command(json!({})), &cmd)
+        .await
+        .unwrap();
+
+    download_mock.assert_async().await;
+    assert_eq!(result.status, "success");
+    let body = result.result.expect("result body");
+    assert_eq!(body["size_bytes"], 8);
+    assert!(
+        body.get("run_id").is_none(),
+        "must not invent a run_id: {}",
+        body
+    );
+}
+
+#[tokio::test]
 async fn restore_with_a_failing_download_reports_failure() {
     let _guard = env_lock().await;
 
