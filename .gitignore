@@ -6,3 +6,5 @@ __pycache__
 target
 .env
 .claude
+.understand-anything/
+stacker/stacker/tests/
