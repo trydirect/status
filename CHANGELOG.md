@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 — 2026-12-09
+### Added
+- Native `backup` agent command (WS-1): the Stacker queue carries a typed dump/restore plan (`DumpPlan`/`RestorePlan`, backup-core wire format) and the agent runs `plan.argv` as a child process (no host shell) while streaming the archive to a pluggable backup-storage backend over its native HTTP client — multipart upload, OAuth2 client-credentials, `$ENV` resolution allowlisted to `AGENT_ID`, `BACKUP_*` and the plan's own `Auth` `*_env` names (FEATURES.md). `dump` requires `run_id`; `restore` temporarily accepts it missing (tracked in BUGS.md).
+- Aggregate health (`all_health`) and successful `deploy_app` results carry an optional `stack_compose: {dir, file}` — the real compose location of the stack, so Stacker stops guessing `/home/trydirect/<name>-<id>`.
+- FEATURES.md spec for the native `sandbox` agent command (WS-S).
+
 ### Fixed
 - `deploy_app`/`deploy_with_configs` write relative `config_files[].destination_path` values (and the Vault-fetched `.env`) under the resolved compose project directory — the same base Compose uses for relative `env_file:` entries (`COMPOSE_PROJECT_DIR` when set) — instead of the agent process's CWD, where they landed in the container overlay and never reached the containers while the command reported success (BUGS.md). Absolute destinations keep working as-is; the `Writing config file from command payload` / `Config file written to disk` log lines now report the resolved absolute path. Drift policy and atomic writes are unchanged.
 - `ensure_env_files_exist` never creates env files outside the compose project directory: `env_file` entries with `..` segments or absolute paths resolving outside the project are refused with an `env_file_outside_project` error naming the offending service and the absolute resolved path, instead of being papered over with an empty file in the container overlay (BUGS.md). Env-file collection also drops a regex false positive on keys like `my_env_file:` and no longer creates junk files for comment-only `env_file:` values.
@@ -12,6 +17,14 @@
 - A blank `my.stacker.service` label no longer masks a valid Compose service label when deriving a container's app code (PR #140 review).
 - The bundled discovery consumer retains the `app_code` the agent reports for each container, so a container named `project-app-1` matches its registered app `floci` instead of being suggested as unregistered (PR #140 review).
 - Homebrew formula template uses `license any_of: ["MIT", "Apache-2.0"]` as Homebrew's alternatives syntax requires (PR #140 review); a rendering test pins it.
+- Vault: the agent trusts the CA that signs Vault instead of only the public root store, and only the configured CA once one is configured; `vault_unavailable` is diagnosed instead of silently degrading mTLS (38).
+- Runtime env bodies are hashed the way Stacker stamps them (`hash_env_body_semantic` normalization: comment/blank lines and Stacker-owned `DEPLOYMENT_HASH`/`STACKER_`/`DOCKER_`/`VAULT_`/`AGENT_` keys dropped, remaining pairs sorted), so an unchanged rendered `.env` is no longer reported as drifted and repeat `deploy_app` runs don't need `--force`; a changed user key is still detected as drift.
+
+### Changed
+- Dependency updates: `next` 16.2.11, `tailwindcss` 4.3.5, `js-yaml` 4.3.1, `nanoid` 3.3.18, `@types/react` 19.3.3, `@types/react-dom` 19.3.0, `serde_with` 3.22.0.
+
+### Security
+- `ws` 8.21.0 → 8.23.1 in the vendored `stacker/stacker` npm dependencies (PR #155).
 
 ## 0.2.2 — 2026-11-13
 ### Added
