@@ -3260,7 +3260,10 @@ async fn resolve_compose_paths_for_service(
 
 #[cfg(feature = "docker")]
 fn resolve_compose_paths_from_env() -> Option<(String, String)> {
-    let dir = std::env::var("COMPOSE_PROJECT_DIR").ok()?;
+    // Blank means unset (provided config is blanked by bake; see
+    // `utils::env`) — an empty COMPOSE_PROJECT_DIR must not resolve compose
+    // paths against the process's root.
+    let dir = crate::utils::env::env_nonblank("COMPOSE_PROJECT_DIR")?;
     let dir_path = std::path::Path::new(&dir);
     let file = resolve_compose_file_in_dir(dir_path)
         .unwrap_or_else(|| dir_path.join("docker-compose.yml"));
