@@ -31,7 +31,7 @@ FROM gcr.io/distroless/cc
 # always matches the code on that box. tests/config_contract.rs pins that
 # both channels exist.
 ARG CONFIG_CONTRACT=""
-LABEL io.stacker.config_contract="$CONFIG_CONTRACT"
+LABEL my.stacker.config_contract="$CONFIG_CONTRACT"
 WORKDIR /app
 COPY --from=builder /status /status
 COPY templates templates

@@ -40,6 +40,8 @@ const IDENTITY_AND_SECRET_KEYS: &[&str] = &[
     "STACKER_SERVER_ID",
     "VAULT_TOKEN",
     "NPM_PASSWORD",
+    "VAULT_CLIENT_CERT",
+    "VAULT_CLIENT_KEY",
     "STATUS_PANEL_PASSWORD",
 ];
 
@@ -201,7 +203,7 @@ fn the_image_ships_the_contract() {
     // the OCI label (read via docker inspect) and the bundled file (fallback
     // and on-box readability).
     assert!(
-        DOCKERFILE_PROD.contains("io.stacker.config_contract"),
+        DOCKERFILE_PROD.contains("my.stacker.config_contract"),
         "Dockerfile.prod must expose the contract as an OCI label"
     );
     assert!(
