@@ -2,6 +2,18 @@
 FROM clux/muslrust:stable AS builder
 ARG TARGETARCH
 
+# The config contract label is mandatory (review on #159): a build without
+# the argument would ship an empty label while the bundled file holds the
+# contract, leaving the two channels out of sync. Every supported build path
+# passes CONFIG_CONTRACT from config_contract.json (see development.md and
+# .github/workflows/ci.yml).
+ARG CONFIG_CONTRACT=""
+RUN test -n "$CONFIG_CONTRACT" || { \
+      echo "CONFIG_CONTRACT build-arg is required; pass:" >&2; \
+      echo "  --build-arg CONFIG_CONTRACT=\"\$(jq -c . config_contract.json)\"" >&2; \
+      exit 1; \
+    }
+
 WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
 COPY build.rs build.rs
