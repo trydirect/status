@@ -40,7 +40,7 @@
           "required": false
         },
         "ALERT_WEBHOOK_URL": {
-          "mutability": "editable",
+          "mutability": "provided",
           "required": false
         },
         "BACKUP_PATH": {
@@ -85,7 +85,7 @@
           "mutability": "fixed"
         },
         "METRICS_WEBHOOK": {
-          "mutability": "editable",
+          "mutability": "provided",
           "required": false
         },
         "NGINX_CONTAINER": {
@@ -272,7 +272,7 @@
           "required": false
         },
         "ALERT_WEBHOOK_URL": {
-          "mutability": "editable",
+          "mutability": "provided",
           "required": false
         },
         "BACKUP_PATH": {
@@ -317,7 +317,7 @@
           "mutability": "fixed"
         },
         "METRICS_WEBHOOK": {
-          "mutability": "editable",
+          "mutability": "provided",
           "required": false
         },
         "NGINX_CONTAINER": {

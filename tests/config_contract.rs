@@ -30,9 +30,11 @@ const CONTRACT: &str = include_str!("../config_contract.json");
 const SCHEMA: &str = include_str!("contracts/marketplace-field-policy.schema.json");
 const DOCKERFILE_PROD: &str = include_str!("../Dockerfile.prod");
 
-/// Identity and credential keys. The snapshot must never ship a build box's
-/// values for these, so the contract may only mark them `provided` or
-/// `generated` — never `fixed` or `editable`, which survive the bake.
+/// Identity, credential and secret-bearing keys. The snapshot must never ship
+/// a build box's values for these, so the contract may only mark them
+/// `provided` or `generated` — never `fixed` or `editable`, which survive the
+/// bake. Webhook URLs are here because they carry tokens in their query
+/// strings (review on #160).
 const IDENTITY_AND_SECRET_KEYS: &[&str] = &[
     "AGENT_ID",
     "AGENT_TOKEN",
@@ -43,6 +45,8 @@ const IDENTITY_AND_SECRET_KEYS: &[&str] = &[
     "VAULT_CLIENT_CERT",
     "VAULT_CLIENT_KEY",
     "STATUS_PANEL_PASSWORD",
+    "ALERT_WEBHOOK_URL",
+    "METRICS_WEBHOOK",
 ];
 
 fn contract() -> serde_json::Value {
@@ -207,7 +211,13 @@ fn every_env_key_read_in_src_is_declared() {
     // Known limit: keys read through a variable (`env::var(k)`) are invisible
     // to a text sweep; those are covered by the declaration tests above.
     const ALLOWED_UNDECLARED: &[&str] = &["HOSTNAME"];
-    const READ_MARKERS: &[&str] = &["env::var(", "env::var_os(", "env_flag_enabled(", "parse("];
+    const READ_MARKERS: &[&str] = &[
+        "env::var(",
+        "env::var_os(",
+        "env_flag_enabled(",
+        "env_nonblank(",
+        "parse(",
+    ];
 
     let declared = fields("agent");
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -266,6 +276,28 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     files
+}
+
+#[test]
+fn the_env_sanitize_list_matches_the_contract() {
+    // `utils::env::sanitize_provided_env` clears blank provided values at
+    // startup ("blank means unset", review on #160). Its key list must be
+    // exactly the contract's `provided` fields — a contract change without a
+    // list update would silently keep a baked value alive.
+    let all_fields = fields("agent");
+    let provided: std::collections::BTreeSet<&str> = all_fields
+        .iter()
+        .filter(|(_, policy)| policy["mutability"] == "provided")
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let sanitize: std::collections::BTreeSet<&str> = status_panel::utils::env::PROVIDED_ENV_KEYS
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        provided, sanitize,
+        "utils::env::PROVIDED_ENV_KEYS must mirror the contract's provided fields"
+    );
 }
 
 #[test]

@@ -19,6 +19,13 @@ docker buildx build \
 `my.stacker.config_contract` label carries the contract, and an empty label
 would desync it from the bundled `config_contract.json`.
 
+> **Any other build pipeline must pass the same argument.** That includes the
+> external ARM build: since the builder stage rejects a missing
+> `CONFIG_CONTRACT`, a pipeline that does not pass
+> `--build-arg CONFIG_CONTRACT="$(jq -c . config_contract.json)"` will fail
+> at build time (deliberately — an empty label would desync the two contract
+> channels).
+
 This requires a sibling checkout at `../stacker` because `Cargo.toml` includes
 local path dependencies from that repository.
 

@@ -448,9 +448,7 @@ fn sanitized_endpoint(url: &str) -> String {
 /// certificate file (review on #159: baking broke Vault mTLS because the
 /// blank inline PEM was treated as configured).
 fn env_nonblank(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+    crate::utils::env::env_nonblank(key)
 }
 
 fn load_mtls_identity() -> Result<Option<Identity>, String> {
@@ -669,9 +667,12 @@ impl VaultClient {
     /// - Returns `Ok(None)` if Vault is not configured, allowing agents to
     ///   operate in environments without Vault (development, testing).
     pub fn from_env() -> Result<Option<Self>> {
-        let base_url = std::env::var("VAULT_ADDRESS").ok();
-        let token = std::env::var("VAULT_TOKEN").ok();
-        let prefix = std::env::var("VAULT_AGENT_PATH_PREFIX").ok();
+        // Blank means unset (provided config is blanked by bake; see
+        // `utils::env`): a blank VAULT_TOKEN must degrade to "Vault not
+        // configured", not to a client authenticating with an empty token.
+        let base_url = crate::utils::env::env_nonblank("VAULT_ADDRESS");
+        let token = crate::utils::env::env_nonblank("VAULT_TOKEN");
+        let prefix = crate::utils::env::env_nonblank("VAULT_AGENT_PATH_PREFIX");
 
         match (base_url, token, prefix) {
             (Some(base), Some(tok), Some(pref)) => {
