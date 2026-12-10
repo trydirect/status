@@ -25,6 +25,10 @@ exclude = [
     "development.md*",
     "TODO.md",
     "BUGS.md",
+    # Repository-only guard: include_str!s Dockerfile.prod and walks src/,
+    # neither of which ships in the package (review on #159: a packaged-crate
+    # `cargo test` must compile).
+    "tests/config_contract.rs",
 ]
 
 [features]

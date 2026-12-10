@@ -440,24 +440,37 @@ fn sanitized_endpoint(url: &str) -> String {
 /// misconfiguration, and degrading it to a plain TLS connection silently
 /// broke every Vault read (stacker BUGS.md #38 — remote proxy commands then
 /// died with a context-free vault_unavailable).
+/// The env var's value, or `None` when the variable is unset **or blank**.
+///
+/// Blank means unset for configuration: bake sanitization blanks `provided`
+/// values (`config_contract.json`), so a cloned box carries
+/// `VAULT_CLIENT_CERT=` — an empty string that must not shadow a valid
+/// certificate file (review on #159: baking broke Vault mTLS because the
+/// blank inline PEM was treated as configured).
+fn env_nonblank(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 fn load_mtls_identity() -> Result<Option<Identity>, String> {
-    let cert_pem = match std::env::var("VAULT_CLIENT_CERT") {
-        Ok(pem) => Some(pem),
-        Err(_) => match std::env::var("VAULT_CLIENT_CERT_PATH") {
-            Ok(path) => Some(std::fs::read_to_string(&path).map_err(|error| {
+    let cert_pem = match env_nonblank("VAULT_CLIENT_CERT") {
+        Some(pem) => Some(pem),
+        None => match env_nonblank("VAULT_CLIENT_CERT_PATH") {
+            Some(path) => Some(std::fs::read_to_string(&path).map_err(|error| {
                 format!("VAULT_CLIENT_CERT_PATH '{}' is unreadable: {}", path, error)
             })?),
-            Err(_) => None,
+            None => None,
         },
     };
 
-    let key_pem = match std::env::var("VAULT_CLIENT_KEY") {
-        Ok(pem) => Some(pem),
-        Err(_) => match std::env::var("VAULT_CLIENT_KEY_PATH") {
-            Ok(path) => Some(std::fs::read_to_string(&path).map_err(|error| {
+    let key_pem = match env_nonblank("VAULT_CLIENT_KEY") {
+        Some(pem) => Some(pem),
+        None => match env_nonblank("VAULT_CLIENT_KEY_PATH") {
+            Some(path) => Some(std::fs::read_to_string(&path).map_err(|error| {
                 format!("VAULT_CLIENT_KEY_PATH '{}' is unreadable: {}", path, error)
             })?),
-            Err(_) => None,
+            None => None,
         },
     };
 
@@ -500,13 +513,13 @@ const DEFAULT_VAULT_CA_PATH: &str = "/etc/vault/certs/ca.crt";
 /// unreadable or unparsable fails loudly, for the same reason
 /// `load_mtls_identity` fails: silent degradation is what hid the bug.
 fn load_vault_root_certificates() -> Result<Vec<Certificate>, String> {
-    let pem = match std::env::var("VAULT_CACERT") {
-        Ok(pem) => Some(pem),
-        Err(_) => match std::env::var("VAULT_CACERT_PATH") {
-            Ok(path) => Some(std::fs::read_to_string(&path).map_err(|error| {
+    let pem = match env_nonblank("VAULT_CACERT") {
+        Some(pem) => Some(pem),
+        None => match env_nonblank("VAULT_CACERT_PATH") {
+            Some(path) => Some(std::fs::read_to_string(&path).map_err(|error| {
                 format!("VAULT_CACERT_PATH '{}' is unreadable: {}", path, error)
             })?),
-            Err(_) => std::fs::read_to_string(DEFAULT_VAULT_CA_PATH).ok(),
+            None => std::fs::read_to_string(DEFAULT_VAULT_CA_PATH).ok(),
         },
     };
 
@@ -1630,6 +1643,61 @@ mod tests {
         assert_eq!(roots.len(), 1);
 
         clear_vault_ca_env();
+    }
+
+    /// Bake blanks `provided` values, so a clone carries `VAULT_CLIENT_CERT=`.
+    /// The blank must count as unset: the file-based credentials have to stay
+    /// usable (review on #159).
+    #[test]
+    fn a_blank_inline_pem_is_unset_and_the_file_paths_are_tried() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_vault_ca_env();
+        std::env::remove_var("VAULT_CLIENT_CERT");
+        std::env::remove_var("VAULT_CLIENT_CERT_PATH");
+        std::env::remove_var("VAULT_CLIENT_KEY");
+        std::env::remove_var("VAULT_CLIENT_KEY_PATH");
+        std::env::set_var("VAULT_CLIENT_CERT", " ");
+        std::env::set_var("VAULT_CLIENT_KEY", "");
+        std::env::set_var("VAULT_CLIENT_CERT_PATH", "/nonexistent/for-test.crt");
+        std::env::set_var("VAULT_CLIENT_KEY_PATH", "/nonexistent/for-test.key");
+
+        let err = load_mtls_identity().expect_err("the fixture files do not exist");
+        assert!(
+            err.contains("VAULT_CLIENT_CERT_PATH"),
+            "the blank inline PEM shadowed the file lookup: {err}"
+        );
+
+        std::env::remove_var("VAULT_CLIENT_CERT");
+        std::env::remove_var("VAULT_CLIENT_KEY");
+        std::env::remove_var("VAULT_CLIENT_CERT_PATH");
+        std::env::remove_var("VAULT_CLIENT_KEY_PATH");
+    }
+
+    /// The same for the inline CA: `VAULT_CACERT=` must fall through to
+    /// `VAULT_CACERT_PATH`.
+    #[test]
+    fn a_blank_inline_ca_is_unset_and_the_file_path_is_tried() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_vault_ca_env();
+        std::env::set_var("VAULT_CACERT", "");
+        std::env::set_var("VAULT_CACERT_PATH", "/nonexistent/for-test-ca.crt");
+
+        let err = load_vault_root_certificates().expect_err("the fixture file does not exist");
+        assert!(
+            err.contains("VAULT_CACERT_PATH"),
+            "the blank inline CA shadowed the file lookup: {err}"
+        );
+
+        clear_vault_ca_env();
+    }
+
+    #[test]
+    fn a_blank_value_counts_as_unset() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("VAULT_TEST_BLANK", "  \t ");
+        assert!(env_nonblank("VAULT_TEST_BLANK").is_none());
+        assert!(env_nonblank("VAULT_TEST_UNSET_KEY").is_none());
+        std::env::remove_var("VAULT_TEST_BLANK");
     }
 
     #[test]

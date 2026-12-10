@@ -197,6 +197,78 @@ fn volumes_allow_only_fixed_or_generated() {
 }
 
 #[test]
+fn every_env_key_read_in_src_is_declared() {
+    // Mechanical sweep: any env key non-test code reads must have a policy in
+    // the contract. (Review on #159 found ALERT_*, COMPOSE_PROJECT_DIR and
+    // PIPE_* read by the agent but undeclared.) Test modules are cut away at
+    // the first `#[cfg(test)]` — they set fixture keys that are not
+    // configuration. Container-provided `HOSTNAME` is not a template key.
+    //
+    // Known limit: keys read through a variable (`env::var(k)`) are invisible
+    // to a text sweep; those are covered by the declaration tests above.
+    const ALLOWED_UNDECLARED: &[&str] = &["HOSTNAME"];
+    const READ_MARKERS: &[&str] = &["env::var(", "env::var_os(", "env_flag_enabled(", "parse("];
+
+    let declared = fields("agent");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut seen = std::collections::BTreeSet::new();
+
+    for entry in walk(&src) {
+        let source = std::fs::read_to_string(&entry).expect("src file is readable");
+        for line in source.lines() {
+            if line.trim_start().starts_with("#[cfg(test)]") {
+                break; // the rest of the file is the test module
+            }
+            for marker in READ_MARKERS {
+                for (at, _) in line.match_indices(marker) {
+                    let rest = line[at + marker.len()..].trim_start();
+                    let Some(quoted) = rest.strip_prefix('"') else {
+                        continue;
+                    };
+                    let Some(end) = quoted.find('"') else {
+                        continue;
+                    };
+                    let key = &quoted[..end];
+                    if key.len() >= 4
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    {
+                        seen.insert(key.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        seen.len() >= 45,
+        "the sweep barely found anything ({} keys) — its markers broke",
+        seen.len()
+    );
+    for key in &seen {
+        assert!(
+            declared.contains_key(key) || ALLOWED_UNDECLARED.contains(&key.as_str()),
+            "{key} is read from the environment but not declared in config_contract.json"
+        );
+    }
+}
+
+/// Every `*.rs` file under `dir`, recursively (no walkdir dependency here).
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("src/ exists") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[test]
 fn the_image_ships_the_contract() {
     // The contract must travel with the image, so what bake reads on the
     // build box always matches the code on that box. Two channels, one file:

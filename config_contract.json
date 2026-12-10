@@ -2,121 +2,465 @@
   "services": {
     "web": {
       "fields": {
-        "AGENT_ID": { "mutability": "provided" },
-        "AGENT_TOKEN": { "mutability": "provided" },
-        "DEPLOYMENT_HASH": { "mutability": "provided" },
-        "STACKER_SERVER_ID": { "mutability": "provided" },
-        "VAULT_TOKEN": { "mutability": "provided", "required": false },
-        "NPM_PASSWORD": { "mutability": "provided", "required": false },
-        "VAULT_CLIENT_CERT": { "mutability": "provided", "required": false },
-        "VAULT_CLIENT_KEY": { "mutability": "provided", "required": false },
+        "AGENT_ID": {
+          "mutability": "provided"
+        },
+        "AGENT_SCOPES": {
+          "mutability": "editable",
+          "required": false
+        },
+        "AGENT_TOKEN": {
+          "mutability": "provided"
+        },
+        "AGENT_VERSION": {
+          "mutability": "fixed"
+        },
+        "ALERT_CPU_CRITICAL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_CPU_WARNING": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_DISK_CRITICAL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_DISK_WARNING": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_MEMORY_CRITICAL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_MEMORY_WARNING": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_WEBHOOK_URL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "BACKUP_PATH": {
+          "mutability": "editable"
+        },
+        "COMMAND_PAYLOAD_DEBUG": {
+          "mutability": "fixed",
+          "required": false
+        },
+        "COMMAND_TIMEOUT_SECS": {
+          "mutability": "fixed"
+        },
+        "COMPOSE_AGENT_ENABLED": {
+          "mutability": "editable",
+          "required": false
+        },
+        "COMPOSE_PROJECT_DIR": {
+          "mutability": "provided",
+          "required": false
+        },
+        "CONTROL_PLANE": {
+          "mutability": "editable",
+          "required": false
+        },
+        "DASHBOARD_URL": {
+          "mutability": "editable"
+        },
+        "DEPLOYMENT_HASH": {
+          "mutability": "provided"
+        },
+        "DOCKER_SOCK": {
+          "mutability": "fixed"
+        },
+        "IP_HELP_LINK": {
+          "mutability": "fixed"
+        },
+        "MARKETPLACE_URL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "METRICS_INTERVAL_SECS": {
+          "mutability": "fixed"
+        },
+        "METRICS_WEBHOOK": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NGINX_CONTAINER": {
+          "mutability": "fixed"
+        },
+        "NOTIFICATION_POLL_SECS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NPM_ALLOW_ENV_FALLBACK": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NPM_EMAIL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NPM_HOST": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NPM_PASSWORD": {
+          "mutability": "provided",
+          "required": false
+        },
+        "PIPE_POLL_INTERVAL_SECS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "PIPE_RUNTIME_STATE_PATH": {
+          "mutability": "provided",
+          "required": false
+        },
+        "POLLING_BACKOFF_SECS": {
+          "mutability": "fixed"
+        },
+        "POLLING_TIMEOUT_SECS": {
+          "mutability": "fixed"
+        },
+        "RATE_LIMIT_PER_MIN": {
+          "mutability": "editable",
+          "required": false
+        },
+        "REPLAY_TTL_SECS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "SIGNATURE_MAX_SKEW_SECS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "STACKER_SERVER_ID": {
+          "mutability": "provided"
+        },
+        "STATUS_PANEL_BIND": {
+          "mutability": "editable",
+          "required": false
+        },
+        "STATUS_PANEL_HTTPS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "STATUS_PANEL_NPM_CREDENTIAL_PATH": {
+          "mutability": "provided",
+          "required": false
+        },
         "STATUS_PANEL_PASSWORD": {
           "mutability": "generated",
           "type": "hex",
           "min_length": 32,
           "display": "password"
         },
-        "STATUS_PANEL_USERNAME": { "mutability": "editable" },
-        "STATUS_PANEL_BIND": { "mutability": "editable", "required": false },
-        "STATUS_PANEL_HTTPS": { "mutability": "editable", "required": false },
-        "DASHBOARD_URL": { "mutability": "editable" },
-        "POLLING_TIMEOUT_SECS": { "mutability": "fixed" },
-        "POLLING_BACKOFF_SECS": { "mutability": "fixed" },
-        "COMMAND_TIMEOUT_SECS": { "mutability": "fixed" },
-        "METRICS_INTERVAL_SECS": { "mutability": "fixed" },
-        "METRICS_WEBHOOK": { "mutability": "editable", "required": false },
-        "DOCKER_SOCK": { "mutability": "fixed" },
-        "NGINX_CONTAINER": { "mutability": "fixed" },
-        "IP_HELP_LINK": { "mutability": "fixed" },
-        "AGENT_VERSION": { "mutability": "fixed" },
-        "BACKUP_PATH": { "mutability": "editable" },
-        "TRYDIRECT_IP": { "mutability": "editable", "required": false },
-        "VAULT_ADDRESS": { "mutability": "editable", "required": false },
-        "VAULT_AGENT_PATH_PREFIX": { "mutability": "editable", "required": false },
-        "VAULT_ENV": { "mutability": "editable", "required": false },
-        "VAULT_CLIENT_CERT_PATH": { "mutability": "editable", "required": false },
-        "VAULT_CLIENT_KEY_PATH": { "mutability": "editable", "required": false },
-        "VAULT_CACERT": { "mutability": "editable", "required": false },
-        "VAULT_CACERT_PATH": { "mutability": "editable", "required": false },
-        "STATUS_PANEL_NPM_CREDENTIAL_PATH": { "mutability": "editable", "required": false },
-        "STATUS_PANEL_PROXY_OWNER": { "mutability": "editable", "required": false },
-        "NPM_ALLOW_ENV_FALLBACK": { "mutability": "editable", "required": false },
-        "NPM_HOST": { "mutability": "editable", "required": false },
-        "NPM_EMAIL": { "mutability": "editable", "required": false },
-        "COMPOSE_AGENT_ENABLED": { "mutability": "editable", "required": false },
-        "CONTROL_PLANE": { "mutability": "editable", "required": false },
-        "MARKETPLACE_URL": { "mutability": "editable", "required": false },
-        "RATE_LIMIT_PER_MIN": { "mutability": "editable", "required": false },
-        "REPLAY_TTL_SECS": { "mutability": "editable", "required": false },
-        "SIGNATURE_MAX_SKEW_SECS": { "mutability": "editable", "required": false },
-        "WAIT_REQUIRE_SIGNATURE": { "mutability": "editable", "required": false },
-        "NOTIFICATION_POLL_SECS": { "mutability": "editable", "required": false },
-        "AGENT_SCOPES": { "mutability": "editable", "required": false },
-        "COMMAND_PAYLOAD_DEBUG": { "mutability": "fixed", "required": false },
-        "UPDATE_SERVER_URL": { "mutability": "editable", "required": false },
-        "UPDATE_BINARY_URL": { "mutability": "editable", "required": false },
-        "UPDATE_EXPECTED_SHA256": { "mutability": "editable", "required": false },
-        "UPDATE_STORAGE_PATH": { "mutability": "editable", "required": false }
+        "STATUS_PANEL_PROXY_OWNER": {
+          "mutability": "editable",
+          "required": false
+        },
+        "STATUS_PANEL_USERNAME": {
+          "mutability": "editable"
+        },
+        "TRYDIRECT_IP": {
+          "mutability": "editable",
+          "required": false
+        },
+        "UPDATE_BINARY_URL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "UPDATE_EXPECTED_SHA256": {
+          "mutability": "editable",
+          "required": false
+        },
+        "UPDATE_SERVER_URL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "UPDATE_STORAGE_PATH": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_ADDRESS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_AGENT_PATH_PREFIX": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_CACERT": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_CACERT_PATH": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_CLIENT_CERT": {
+          "mutability": "provided",
+          "required": false
+        },
+        "VAULT_CLIENT_CERT_PATH": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_CLIENT_KEY": {
+          "mutability": "provided",
+          "required": false
+        },
+        "VAULT_CLIENT_KEY_PATH": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_ENV": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_TOKEN": {
+          "mutability": "provided",
+          "required": false
+        },
+        "WAIT_REQUIRE_SIGNATURE": {
+          "mutability": "editable",
+          "required": false
+        }
       },
       "volumes": {}
     },
     "agent": {
       "fields": {
-        "AGENT_ID": { "mutability": "provided" },
-        "AGENT_TOKEN": { "mutability": "provided" },
-        "DEPLOYMENT_HASH": { "mutability": "provided" },
-        "STACKER_SERVER_ID": { "mutability": "provided" },
-        "VAULT_TOKEN": { "mutability": "provided", "required": false },
-        "NPM_PASSWORD": { "mutability": "provided", "required": false },
-        "VAULT_CLIENT_CERT": { "mutability": "provided", "required": false },
-        "VAULT_CLIENT_KEY": { "mutability": "provided", "required": false },
+        "AGENT_ID": {
+          "mutability": "provided"
+        },
+        "AGENT_SCOPES": {
+          "mutability": "editable",
+          "required": false
+        },
+        "AGENT_TOKEN": {
+          "mutability": "provided"
+        },
+        "AGENT_VERSION": {
+          "mutability": "fixed"
+        },
+        "ALERT_CPU_CRITICAL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_CPU_WARNING": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_DISK_CRITICAL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_DISK_WARNING": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_MEMORY_CRITICAL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_MEMORY_WARNING": {
+          "mutability": "editable",
+          "required": false
+        },
+        "ALERT_WEBHOOK_URL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "BACKUP_PATH": {
+          "mutability": "editable"
+        },
+        "COMMAND_PAYLOAD_DEBUG": {
+          "mutability": "fixed",
+          "required": false
+        },
+        "COMMAND_TIMEOUT_SECS": {
+          "mutability": "fixed"
+        },
+        "COMPOSE_AGENT_ENABLED": {
+          "mutability": "editable",
+          "required": false
+        },
+        "COMPOSE_PROJECT_DIR": {
+          "mutability": "provided",
+          "required": false
+        },
+        "CONTROL_PLANE": {
+          "mutability": "editable",
+          "required": false
+        },
+        "DASHBOARD_URL": {
+          "mutability": "editable"
+        },
+        "DEPLOYMENT_HASH": {
+          "mutability": "provided"
+        },
+        "DOCKER_SOCK": {
+          "mutability": "fixed"
+        },
+        "IP_HELP_LINK": {
+          "mutability": "fixed"
+        },
+        "MARKETPLACE_URL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "METRICS_INTERVAL_SECS": {
+          "mutability": "fixed"
+        },
+        "METRICS_WEBHOOK": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NGINX_CONTAINER": {
+          "mutability": "fixed"
+        },
+        "NOTIFICATION_POLL_SECS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NPM_ALLOW_ENV_FALLBACK": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NPM_EMAIL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NPM_HOST": {
+          "mutability": "editable",
+          "required": false
+        },
+        "NPM_PASSWORD": {
+          "mutability": "provided",
+          "required": false
+        },
+        "PIPE_POLL_INTERVAL_SECS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "PIPE_RUNTIME_STATE_PATH": {
+          "mutability": "provided",
+          "required": false
+        },
+        "POLLING_BACKOFF_SECS": {
+          "mutability": "fixed"
+        },
+        "POLLING_TIMEOUT_SECS": {
+          "mutability": "fixed"
+        },
+        "RATE_LIMIT_PER_MIN": {
+          "mutability": "editable",
+          "required": false
+        },
+        "REPLAY_TTL_SECS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "SIGNATURE_MAX_SKEW_SECS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "STACKER_SERVER_ID": {
+          "mutability": "provided"
+        },
+        "STATUS_PANEL_BIND": {
+          "mutability": "editable",
+          "required": false
+        },
+        "STATUS_PANEL_HTTPS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "STATUS_PANEL_NPM_CREDENTIAL_PATH": {
+          "mutability": "provided",
+          "required": false
+        },
         "STATUS_PANEL_PASSWORD": {
           "mutability": "generated",
           "type": "hex",
           "min_length": 32,
           "display": "password"
         },
-        "STATUS_PANEL_USERNAME": { "mutability": "editable" },
-        "STATUS_PANEL_BIND": { "mutability": "editable", "required": false },
-        "STATUS_PANEL_HTTPS": { "mutability": "editable", "required": false },
-        "DASHBOARD_URL": { "mutability": "editable" },
-        "POLLING_TIMEOUT_SECS": { "mutability": "fixed" },
-        "POLLING_BACKOFF_SECS": { "mutability": "fixed" },
-        "COMMAND_TIMEOUT_SECS": { "mutability": "fixed" },
-        "METRICS_INTERVAL_SECS": { "mutability": "fixed" },
-        "METRICS_WEBHOOK": { "mutability": "editable", "required": false },
-        "DOCKER_SOCK": { "mutability": "fixed" },
-        "NGINX_CONTAINER": { "mutability": "fixed" },
-        "IP_HELP_LINK": { "mutability": "fixed" },
-        "AGENT_VERSION": { "mutability": "fixed" },
-        "BACKUP_PATH": { "mutability": "editable" },
-        "TRYDIRECT_IP": { "mutability": "editable", "required": false },
-        "VAULT_ADDRESS": { "mutability": "editable", "required": false },
-        "VAULT_AGENT_PATH_PREFIX": { "mutability": "editable", "required": false },
-        "VAULT_ENV": { "mutability": "editable", "required": false },
-        "VAULT_CLIENT_CERT_PATH": { "mutability": "editable", "required": false },
-        "VAULT_CLIENT_KEY_PATH": { "mutability": "editable", "required": false },
-        "VAULT_CACERT": { "mutability": "editable", "required": false },
-        "VAULT_CACERT_PATH": { "mutability": "editable", "required": false },
-        "STATUS_PANEL_NPM_CREDENTIAL_PATH": { "mutability": "editable", "required": false },
-        "STATUS_PANEL_PROXY_OWNER": { "mutability": "editable", "required": false },
-        "NPM_ALLOW_ENV_FALLBACK": { "mutability": "editable", "required": false },
-        "NPM_HOST": { "mutability": "editable", "required": false },
-        "NPM_EMAIL": { "mutability": "editable", "required": false },
-        "COMPOSE_AGENT_ENABLED": { "mutability": "editable", "required": false },
-        "CONTROL_PLANE": { "mutability": "editable", "required": false },
-        "MARKETPLACE_URL": { "mutability": "editable", "required": false },
-        "RATE_LIMIT_PER_MIN": { "mutability": "editable", "required": false },
-        "REPLAY_TTL_SECS": { "mutability": "editable", "required": false },
-        "SIGNATURE_MAX_SKEW_SECS": { "mutability": "editable", "required": false },
-        "WAIT_REQUIRE_SIGNATURE": { "mutability": "editable", "required": false },
-        "NOTIFICATION_POLL_SECS": { "mutability": "editable", "required": false },
-        "AGENT_SCOPES": { "mutability": "editable", "required": false },
-        "COMMAND_PAYLOAD_DEBUG": { "mutability": "fixed", "required": false },
-        "UPDATE_SERVER_URL": { "mutability": "editable", "required": false },
-        "UPDATE_BINARY_URL": { "mutability": "editable", "required": false },
-        "UPDATE_EXPECTED_SHA256": { "mutability": "editable", "required": false },
-        "UPDATE_STORAGE_PATH": { "mutability": "editable", "required": false }
+        "STATUS_PANEL_PROXY_OWNER": {
+          "mutability": "editable",
+          "required": false
+        },
+        "STATUS_PANEL_USERNAME": {
+          "mutability": "editable"
+        },
+        "TRYDIRECT_IP": {
+          "mutability": "editable",
+          "required": false
+        },
+        "UPDATE_BINARY_URL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "UPDATE_EXPECTED_SHA256": {
+          "mutability": "editable",
+          "required": false
+        },
+        "UPDATE_SERVER_URL": {
+          "mutability": "editable",
+          "required": false
+        },
+        "UPDATE_STORAGE_PATH": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_ADDRESS": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_AGENT_PATH_PREFIX": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_CACERT": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_CACERT_PATH": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_CLIENT_CERT": {
+          "mutability": "provided",
+          "required": false
+        },
+        "VAULT_CLIENT_CERT_PATH": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_CLIENT_KEY": {
+          "mutability": "provided",
+          "required": false
+        },
+        "VAULT_CLIENT_KEY_PATH": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_ENV": {
+          "mutability": "editable",
+          "required": false
+        },
+        "VAULT_TOKEN": {
+          "mutability": "provided",
+          "required": false
+        },
+        "WAIT_REQUIRE_SIGNATURE": {
+          "mutability": "editable",
+          "required": false
+        }
       },
       "volumes": {}
     }
