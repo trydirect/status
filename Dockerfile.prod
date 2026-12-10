@@ -23,11 +23,21 @@ RUN case "${TARGETARCH}" in \
     cp "target/${RUST_TARGET}/release/status" /status
 
 FROM gcr.io/distroless/cc
+# The config contract this image's .env is governed by (bake sanitizes by it;
+# see config_contract.json). The OCI label carries the minified JSON, passed
+# as a build-arg at build time, so bake can read it with `docker inspect`
+# over the SSH it already has; the bundled file is the fallback and the
+# on-box copy. Both travel with the image, so the contract on a build box
+# always matches the code on that box. tests/config_contract.rs pins that
+# both channels exist.
+ARG CONFIG_CONTRACT=""
+LABEL io.stacker.config_contract="$CONFIG_CONTRACT"
 WORKDIR /app
 COPY --from=builder /status /status
 COPY templates templates
 COPY static static
 COPY config.json config.json
+COPY config_contract.json /etc/status-panel/config_contract.json
 ENV RUST_LOG=info
 EXPOSE 5000
 USER 0

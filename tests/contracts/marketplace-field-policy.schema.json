@@ -1,0 +1,291 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "marketplace-field-policy",
+  "description": "Canonical per-field policy shape for config_contract.services.*.fields, shared across Stacker (author/publish), Install Service, and User Service (installer-facing resolution).",
+  "_owner": "stacker",
+  "_consumers": [
+    "stacker",
+    "user",
+    "install",
+    "tools"
+  ],
+  "_notes": [
+    "This schema governs one field entry under config_contract.services.<service>.fields.<FIELD_NAME> in stacker.yml.",
+    "mutability decides who controls the field's final value at install time: fixed (author's value only), editable (author's value is a default the installer can override), provided (buyer must supply the value; author's value is never shipped), generated (system produces a fresh value per install).",
+    "type/length/min_length/values/signing_key/claims/alg only apply when mutability requires them (generated always needs a type; editable may optionally constrain via type+values).",
+    "A legacy stacker.yml using the old required/optional/secret plain string-list shorthand must still parse: required -> {mutability: fixed, required: true}, optional -> {mutability: fixed, required: false}, secret -> {mutability: generated, required: true, type: alphanumeric, min_length: 32}.",
+    "derived_jwt's signing_key is a \"service.FIELD_NAME\" reference to another field in the same config_contract that must itself resolve before this one (independent generated/editable fields resolve first)."
+  ],
+  "version": "v1",
+  "definitions": {
+    "fieldPolicy": {
+      "type": "object",
+      "required": [
+        "mutability"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mutability": {
+          "type": "string",
+          "enum": [
+            "fixed",
+            "editable",
+            "provided",
+            "generated"
+          ]
+        },
+        "required": {
+          "type": "boolean",
+          "default": true
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "hex",
+            "base64",
+            "alphanumeric",
+            "uuid",
+            "enum",
+            "derived_jwt"
+          ]
+        },
+        "display": {
+          "type": "string",
+          "enum": [
+            "boolean",
+            "string",
+            "number",
+            "password"
+          ],
+          "description": "UI rendering hint. Tells the frontend which input widget to render (checkbox, text input, number input, password field). Independent from the generation type."
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Exact length in characters (bytes for base64). Generators produce exactly this many; the platform refuses any other length."
+        },
+        "min_length": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Minimum length in characters (at least). An exact size is declared with length."
+        },
+        "max_length": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum length in characters."
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Regular expression the whole value must match (anchor with ^ and $). Common subset of Rust regex, Python re and JavaScript RegExp: no lookaround, no backreferences. Checked by the platform (blog form and User Service /deploy/start), e.g. \"^sk-[A-Za-z0-9_-]+$\" for an OpenAI key."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "Allowed value set. Required when type=enum."
+        },
+        "signing_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_]+$",
+          "description": "\"service.FIELD_NAME\" reference to the field whose generated/resolved value signs this derived_jwt. Required when type=derived_jwt."
+        },
+        "claims": {
+          "type": "object",
+          "description": "JWT claims template for type=derived_jwt. Required when type=derived_jwt."
+        },
+        "alg": {
+          "type": "string",
+          "enum": [
+            "HS256",
+            "HS384",
+            "HS512"
+          ],
+          "description": "JWT signing algorithm for type=derived_jwt. Required when type=derived_jwt."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mutability": {
+                "const": "generated"
+              }
+            },
+            "required": [
+              "mutability"
+            ]
+          },
+          "then": {
+            "required": [
+              "mutability",
+              "type"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "derived_jwt"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "type",
+              "signing_key",
+              "claims",
+              "alg"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "enum"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "type",
+              "values"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": {
+    "$ref": "#/definitions/fieldPolicy"
+  },
+  "examples": [
+    {
+      "POSTGRES_HOST": {
+        "mutability": "fixed",
+        "required": true
+      },
+      "LOG_LEVEL": {
+        "mutability": "editable",
+        "required": false,
+        "type": "enum",
+        "values": [
+          "debug",
+          "info",
+          "warn",
+          "error"
+        ]
+      },
+      "JWT_SECRET": {
+        "mutability": "generated",
+        "required": true,
+        "type": "hex",
+        "length": 32
+      },
+      "DASHBOARD_PASSWORD": {
+        "mutability": "generated",
+        "required": true,
+        "type": "alphanumeric",
+        "min_length": 20
+      },
+      "ANON_KEY": {
+        "mutability": "generated",
+        "required": true,
+        "type": "derived_jwt",
+        "signing_key": "auth.JWT_SECRET",
+        "claims": {
+          "role": "anon",
+          "iss": "supabase"
+        },
+        "alg": "HS256"
+      }
+    },
+    {
+      "OPENAI_API_KEY": {
+        "mutability": "provided",
+        "required": false,
+        "pattern": "^sk-[A-Za-z0-9_-]+$",
+        "min_length": 40,
+        "max_length": 256
+      },
+      "REALTIME_DB_ENC_KEY": {
+        "mutability": "generated",
+        "type": "alphanumeric",
+        "length": 16
+      }
+    }
+  ],
+  "invalidExamples": [
+    {
+      "reason": "derived_jwt missing signing_key",
+      "fields": {
+        "ANON_KEY": {
+          "mutability": "generated",
+          "type": "derived_jwt",
+          "claims": {
+            "role": "anon"
+          },
+          "alg": "HS256"
+        }
+      }
+    },
+    {
+      "reason": "unknown mutability value",
+      "fields": {
+        "SOME_FIELD": {
+          "mutability": "readonly"
+        }
+      }
+    },
+    {
+      "reason": "generated without a type",
+      "fields": {
+        "SOME_SECRET": {
+          "mutability": "generated"
+        }
+      }
+    },
+    {
+      "reason": "pattern does not compile",
+      "fields": {
+        "BAD_PATTERN": {
+          "mutability": "provided",
+          "pattern": "^(a"
+        }
+      }
+    },
+    {
+      "reason": "min_length over length",
+      "fields": {
+        "MIN_OVER_LENGTH": {
+          "mutability": "generated",
+          "type": "alphanumeric",
+          "length": 16,
+          "min_length": 32
+        }
+      }
+    },
+    {
+      "reason": "min_length over max_length",
+      "fields": {
+        "MIN_OVER_MAX": {
+          "mutability": "provided",
+          "min_length": 300,
+          "max_length": 256
+        }
+      }
+    }
+  ],
+  "_vendored_changes": "Vendored from stacker/tests/contracts/marketplace-field-policy.contract.json. Patched: each allOf if-antecedent now has `required` alongside `properties`. Without it the antecedent is vacuously true for objects missing the discriminating key, so a strict draft-07 validator rejects type-less fields that the schema's own examples declare valid. The patch matches FieldPolicy's implemented validation in stacker/src/cli/config_parser.rs. Upstream fix belongs in the shared fixture."
+}
