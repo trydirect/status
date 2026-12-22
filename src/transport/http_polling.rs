@@ -955,6 +955,24 @@ mod tests {
     }
 
     #[test]
+    fn a_build_release_payload_is_logged_without_its_secrets() {
+        let payload = serde_json::json!({
+            "type": "build_release",
+            "params": {
+                "repo_url": "https://github.com/acme/shop",
+                "git_token": "ghs_secret_token_value",
+                "files": [{"path": "Dockerfile", "content": "FROM node:22 # inline secret"}],
+                "env_vars": {"STRIPE_KEY": "sk_live_value"}
+            }
+        });
+        let shown = redact_sensitive_values(&payload).to_string();
+        for secret in ["ghs_secret_token_value", "inline secret", "sk_live_value"] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+        assert!(shown.contains("https://github.com/acme/shop"), "{shown}");
+    }
+
+    #[test]
     fn build_wait_command_url_with_priority() {
         let url = build_wait_command_url("https://example.com", "dep-1", 30, Some("high"));
         assert_eq!(
