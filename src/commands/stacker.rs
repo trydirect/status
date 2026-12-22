@@ -1036,6 +1036,7 @@ pub enum StackerCommand {
     FetchConfig(FetchConfigCommand),
     ApplyConfig(ApplyConfigCommand),
     DeployApp(DeployAppCommand),
+    BuildRelease(crate::commands::build_release::BuildReleaseCommand),
     RemoveApp(RemoveAppCommand),
     FetchAllConfigs(FetchAllConfigsCommand),
     DeployWithConfigs(DeployWithConfigsCommand),
@@ -2164,6 +2165,16 @@ pub fn parse_stacker_command(cmd: &AgentCommand) -> Result<Option<StackerCommand
             let payload = payload.normalize().with_command_context(cmd);
             payload.validate()?;
             Ok(Some(StackerCommand::DeployApp(payload)))
+        }
+        "build_release" | "stacker.build_release" => {
+            let payload: crate::commands::build_release::BuildReleaseCommand =
+                serde_json::from_value(unwrap_params(&cmd.params))
+                    .context("invalid build_release payload")?;
+            let payload = payload
+                .normalize()
+                .with_context(cmd.deployment_hash.as_deref(), cmd.app_code.as_deref());
+            payload.validate()?;
+            Ok(Some(StackerCommand::BuildRelease(payload)))
         }
         "remove_app" | "stacker.remove_app" => {
             let payload: RemoveAppCommand = serde_json::from_value(unwrap_params(&cmd.params))
@@ -3865,6 +3876,7 @@ async fn execute_with_docker(
         StackerCommand::FetchConfig(data) => handle_fetch_config(agent_cmd, data).await,
         StackerCommand::ApplyConfig(data) => handle_apply_config(agent_cmd, data).await,
         StackerCommand::DeployApp(data) => handle_deploy_app(agent_cmd, data).await,
+        StackerCommand::BuildRelease(data) => handle_build_release(agent_cmd, data).await,
         StackerCommand::RemoveApp(data) => handle_remove_app(agent_cmd, data).await,
         StackerCommand::FetchAllConfigs(data) => handle_fetch_all_configs(agent_cmd, data).await,
         StackerCommand::DeployWithConfigs(data) => {
@@ -7272,6 +7284,48 @@ async fn materialize_deploy_compose(
     }
 
     Ok(())
+}
+
+/// Handle build_release: build and run one commit of a git repository with
+/// supplied build files under the app's project directory
+/// (`commands::build_release`). The token never reaches the result.
+#[cfg(feature = "docker")]
+async fn handle_build_release(
+    agent_cmd: &AgentCommand,
+    data: &crate::commands::build_release::BuildReleaseCommand,
+) -> Result<CommandResult> {
+    use crate::commands::build_release::{run, DockerCompose, GitOptions};
+    let mut result = base_result(
+        agent_cmd,
+        &data.deployment_hash,
+        &data.app_code,
+        "build_release",
+    );
+    let (compose_dir, _) =
+        resolve_compose_paths_for_service(&data.deployment_hash, &data.app_code).await;
+    let request = data.request();
+    match run(
+        &request,
+        std::path::Path::new(&compose_dir),
+        &DockerCompose,
+        GitOptions::default(),
+    )
+    .await
+    {
+        Ok(released) => {
+            result.result = Some(json!({
+                "commit": released.commit,
+                "previous": released.previous,
+            }));
+        }
+        Err(error) => {
+            let message = error.message.replace(&data.git_token, "[REDACTED]");
+            result.status = "failed".into();
+            result.error = Some(format!("{}: {}", error.code, message));
+            result.errors = Some(vec![make_error(error.code, message, None)]);
+        }
+    }
+    Ok(result)
 }
 
 /// Handle deploy_app command - uses docker compose to deploy a new app/service
@@ -11232,6 +11286,47 @@ mod tests {
         }),
         StackerCommand::DeployApp
     );
+    stacker_test!(
+        parses_build_release_command,
+        "build_release",
+        json!({
+            "repo_url": "https://github.com/acme/shop",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "git_token": "ghs_secret_token_value",
+            "files": [{"path": "Dockerfile", "content": "FROM node:22\n"}],
+            "compose_file": ".stacker/docker-compose.yml"
+        }),
+        StackerCommand::BuildRelease
+    );
+
+    #[test]
+    fn a_parsed_build_release_never_shows_its_token() {
+        let cmd = AgentCommand {
+            id: "cmd-test".into(),
+            command_id: "cmd-test".into(),
+            name: "build_release".into(),
+            params: json!({
+                "repo_url": "https://github.com/acme/shop",
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "git_token": "ghs_secret_token_value",
+                "env_vars": {"STRIPE_KEY": "sk_live_value"}
+            }),
+            deployment_hash: Some("testhash".into()),
+            app_code: Some("testapp".into()),
+        };
+        let parsed = parse_stacker_command(&cmd).unwrap().unwrap();
+        let shown = format!("{parsed:?}");
+        assert!(!shown.contains("ghs_secret_token_value"), "{shown}");
+        assert!(!shown.contains("sk_live_value"), "{shown}");
+        match parsed {
+            StackerCommand::BuildRelease(data) => {
+                assert_eq!(data.deployment_hash, "testhash", "taken from the envelope");
+                assert_eq!(data.app_code, "testapp");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     stacker_test!(
         parses_deploy_app_command_with_registry_auth,
         "deploy_app",
