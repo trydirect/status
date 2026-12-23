@@ -7319,7 +7319,12 @@ async fn handle_build_release(
             }));
         }
         Err(error) => {
-            let message = error.message.replace(&data.git_token, "[REDACTED]");
+            // N3a F1: the same scrub as inside `run` (token + env values),
+            // in case a future error path skips it.
+            let mut message = error.message.replace(&data.git_token, "[REDACTED]");
+            for value in request.env_vars.values().filter(|v| v.len() >= 8) {
+                message = message.replace(value, "[REDACTED]");
+            }
             result.status = "failed".into();
             result.error = Some(format!("{}: {}", error.code, message));
             result.errors = Some(vec![make_error(error.code, message, None)]);
