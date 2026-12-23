@@ -271,6 +271,9 @@ pub async fn fetch_commit(
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|error| StepError::new("clone_failed", format!("create workspace: {error}")))?;
+    private_dir(dir)
+        .await
+        .map_err(|error| StepError::new("clone_failed", format!("create workspace: {error}")))?;
     let fail = |code: &'static str| move |message: String| StepError::new(code, message);
 
     run_git(dir, &["init", "-q"], &host, token, options)
@@ -420,6 +423,19 @@ fn tail(text: &str, max: usize) -> String {
 
 const CURRENT: &str = "current";
 
+/// N3a F2: a release workspace holds source and `.env`; only the owning user
+/// may read it.
+#[cfg(unix)]
+async fn private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await
+}
+
+#[cfg(not(unix))]
+async fn private_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Build and run `request` under `base` (the app's project directory).
 /// Keeps the previous version running until the new one is healthy; rolls
 /// back to it when the new one fails to start.
@@ -430,9 +446,31 @@ pub async fn run(
     git: GitOptions,
 ) -> Result<Released, StepError> {
     validate_with(request, git)?;
-    let scrub = |text: String| text.replace(&request.git_token, "[REDACTED]");
+    // N3a F1: a build/up log tail may echo an env value as well as the git
+    // token, so scrub every secret-ish string in the same pass. Values under
+    // 8 characters are left alone - they would mangle ordinary output (the
+    // same threshold the secret redaction uses elsewhere).
+    let secrets: Vec<&str> = std::iter::once(request.git_token.as_str())
+        .chain(
+            request
+                .env_vars
+                .values()
+                .map(String::as_str)
+                .filter(|value| value.len() >= 8),
+        )
+        .collect();
+    let scrub = |text: String| {
+        let mut out = text;
+        for secret in &secrets {
+            out = out.replace(secret, "[REDACTED]");
+        }
+        out
+    };
     let dir = releases_dir(base, &request.app_code);
     tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| StepError::new("write_failed", format!("releases dir: {error}")))?;
+    private_dir(&dir)
         .await
         .map_err(|error| StepError::new("write_failed", format!("releases dir: {error}")))?;
     let previous = tokio::fs::read_to_string(dir.join(CURRENT))
@@ -1254,5 +1292,67 @@ mod tests {
         let mut r = request();
         r.env_vars.insert("A".into(), "one\nB=injected".into());
         assert_eq!(validate(&r).unwrap_err().code, "invalid_payload");
+    }
+
+    // --- N3a: the security audit follow-ups --------------------------------
+
+    /// A Compose whose output echoes what the build saw (env values, the git
+    /// token) - the shape of an accidental leak in a build log tail.
+    struct LeakyCompose;
+
+    #[async_trait::async_trait]
+    impl Compose for LeakyCompose {
+        async fn build(&self, _dir: &Path, _file: &str, _project: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn up(&self, _dir: &Path, _file: &str, _project: &str) -> Result<(), String> {
+            Err(concat!(
+                "ERROR: failed to start: invalid credentials ",
+                "sk_live_value (STRIPE_KEY) for ghs_secret_token_value"
+            )
+            .into())
+        }
+    }
+
+    /// N3a F1: the tail of a build/up log may carry an env value or the git
+    /// token; the error that reaches `commands` must carry neither.
+    #[tokio::test]
+    async fn a_failure_message_carries_no_env_value_and_no_git_token() {
+        let (url, first, _) = source_repo();
+        let error = run(
+            &release_request(&url, &first),
+            &temp("base-leak"),
+            &LeakyCompose,
+            TEST_GIT,
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.message.contains("sk_live_value"), "{error:?}");
+        assert!(
+            !error.message.contains("ghs_secret_token_value"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("[REDACTED]"), "{error:?}");
+    }
+
+    /// N3a F2: the release workspace holds source and `.env`; only the owning
+    /// user may read it.
+    #[tokio::test]
+    async fn the_release_workspace_is_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let (url, first, _) = source_repo();
+        let base = temp("base-perms");
+        run(
+            &release_request(&url, &first),
+            &base,
+            &FakeCompose::default(),
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let releases = releases_dir(&base, "shop");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&releases), 0o700, "releases dir {releases:?}");
+        assert_eq!(mode(&releases.join(&first)), 0o700, "workspace");
     }
 }
