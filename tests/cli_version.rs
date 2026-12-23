@@ -1,4 +1,4 @@
-use assert_cmd::Command;
+use assert_cmd::cargo::cargo_bin_cmd;
 
 fn expected_version_output() -> String {
     let base = env!("CARGO_PKG_VERSION");
@@ -19,7 +19,7 @@ fn expected_version_output() -> String {
 
 #[test]
 fn status_version_prints_display_version_only() {
-    let mut cmd = Command::cargo_bin("status").unwrap();
+    let mut cmd = cargo_bin_cmd!("status");
     cmd.arg("--version")
         .assert()
         .success()
@@ -29,7 +29,7 @@ fn status_version_prints_display_version_only() {
 
 #[test]
 fn status_short_version_flag_prints_display_version_only() {
-    let mut cmd = Command::cargo_bin("status").unwrap();
+    let mut cmd = cargo_bin_cmd!("status");
     cmd.arg("-V")
         .assert()
         .success()
