@@ -678,7 +678,7 @@ mod tests {
         let error = None;
         let errors: Option<Vec<CommandError>> = None;
         let completed_at = "2023-11-15T10:00:00Z";
-        let executed_by = Some("compose_agent");
+        let executed_by = "compose_agent";
 
         let mut payload = serde_json::Map::new();
         payload.insert(
@@ -699,7 +699,7 @@ mod tests {
         );
         payload.insert(
             "executed_by".to_string(),
-            serde_json::Value::String(executed_by.unwrap().to_string()),
+            serde_json::Value::String(executed_by.to_string()),
         );
         if let Some(value) = result.clone() {
             payload.insert("result".to_string(), value);
@@ -739,7 +739,7 @@ mod tests {
             &error,
             &errors,
             completed_at,
-            executed_by,
+            Some(executed_by),
         )
         .await
         .expect("report_result should succeed");
@@ -841,7 +841,7 @@ mod tests {
         let error = None;
         let errors: Option<Vec<CommandError>> = None;
         let completed_at = "2023-11-15T10:00:00Z";
-        let executed_by = Some("compose_agent");
+        let executed_by = "compose_agent";
 
         let mut payload = serde_json::Map::new();
         payload.insert(
@@ -862,7 +862,7 @@ mod tests {
         );
         payload.insert(
             "executed_by".into(),
-            serde_json::Value::String(executed_by.unwrap().to_string()),
+            serde_json::Value::String(executed_by.to_string()),
         );
         payload.insert("error".into(), serde_json::Value::Null);
 
@@ -896,7 +896,7 @@ mod tests {
             &error,
             &errors,
             completed_at,
-            executed_by,
+            Some(executed_by),
         )
         .await
         .expect("report_result_with_retry should succeed");

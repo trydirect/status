@@ -1900,6 +1900,9 @@ mod tests {
         .expect("npm credential fixture should be valid json")
     }
 
+    // The env lock is a std mutex shared with the sync tests of this module;
+    // holding it across the awaits of this test serializes env access only.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn fetch_npm_credentials_reads_vault_v2_fixture_shape() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -1944,6 +1947,7 @@ mod tests {
                 .ends_with("/v1/secret/base/status_panel/hosts/server-123/npm_credentials")));
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn fetch_npm_credentials_reads_documented_vault_v1_fixture_shape() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -1980,6 +1984,7 @@ mod tests {
         assert_eq!(credentials.password(), "secret");
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn fetch_npm_credentials_accepts_string_schema_version() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -2017,6 +2022,7 @@ mod tests {
         assert_eq!(credentials.password(), "secret");
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn fetch_npm_credentials_rejects_unsupported_string_schema_version() {
         let _guard = ENV_LOCK.lock().unwrap();
