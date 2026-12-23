@@ -1,4 +1,7 @@
-FROM clux/muslrust:stable AS builder
+# Pin the platform: the binary below is x86_64-musl, and on an arm64 host the
+# multi-arch manifest serves an aarch64 toolchain whose cc1 rejects the x86
+# flags ring's build script passes (-m64).
+FROM --platform=linux/amd64 clux/muslrust:stable AS builder
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
