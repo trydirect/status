@@ -546,7 +546,10 @@ pub async fn run(
             let name = entry.file_name().to_string_lossy().into_owned();
             let keep =
                 name == CURRENT || name == request.commit || Some(&name) == previous.as_ref();
-            if !keep && entry.path().is_dir() {
+            // Only release workspaces (named by a full commit SHA) are pruned.
+            let workspace =
+                name.len() == 40 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !keep && workspace && entry.path().is_dir() {
                 let _ = tokio::fs::remove_dir_all(entry.path()).await;
             }
         }
@@ -1333,6 +1336,31 @@ mod tests {
             "{error:?}"
         );
         assert!(error.message.contains("[REDACTED]"), "{error:?}");
+    }
+
+    /// N3a: pruning removes old release workspaces only - directories named
+    /// by a full commit SHA. Anything else under the releases dir (a
+    /// directory an operator keeps there, or what a symlinked releases dir
+    /// points at) is never deleted.
+    #[tokio::test]
+    async fn pruning_removes_only_release_workspaces() {
+        let (url, first, _) = source_repo();
+        let base = temp("base-prune-foreign");
+        let foreign = releases_dir(&base, "shop").join("keep-me");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("data"), "x").unwrap();
+        run(
+            &release_request(&url, &first),
+            &base,
+            &FakeCompose::default(),
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        assert!(
+            foreign.join("data").is_file(),
+            "a directory that is not a release workspace survives pruning"
+        );
     }
 
     /// N3a F2: the release workspace holds source and `.env`; only the owning
