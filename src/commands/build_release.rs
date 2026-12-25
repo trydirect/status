@@ -9,7 +9,16 @@
 //! - only `https` is allowed for git (also for submodules);
 //! - every build file is written inside the release workspace (no absolute
 //!   paths, no `..`, nothing under `.git`);
-//! - nothing runs before the whole request is validated.
+//! - nothing runs before the whole request is validated;
+//! - git and `docker compose` start with an empty environment plus a short
+//!   allowlist, so nothing of the agent's own environment (its token, its
+//!   Vault settings) reaches them or the release;
+//! - release `env_vars` are never written into the workspace (it is the
+//!   build context, so a file there ends up in the image): they go to
+//!   `.releases/<app>/<sha>.env` next to it (0600), which compose gets as
+//!   `--env-file` for `${VAR}` interpolation and, through a generated
+//!   override, as `env_file:` of every service built from the repository;
+//!   values are quoted so compose reads them back byte for byte.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -126,6 +135,11 @@ fn validate_with(request: &Request, git: GitOptions) -> Result<(), StepError> {
         if !key_ok {
             return invalid("env_vars keys must be [A-Za-z_][A-Za-z0-9_]*");
         }
+        if reserved_env_key(key) {
+            return invalid(&format!(
+                "env_vars key {key:?} is reserved: it would change how docker compose runs"
+            ));
+        }
     }
     if request
         .env_vars
@@ -135,6 +149,73 @@ fn validate_with(request: &Request, git: GitOptions) -> Result<(), StepError> {
         return invalid("env_vars values must be single-line");
     }
     Ok(())
+}
+
+/// Names a release may not set: they reach the `docker compose` process
+/// environment and would change the Docker CLI itself (its daemon, its
+/// config, its plugins, the dynamic loader) rather than the application.
+fn reserved_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    COMPOSE_ENV_ALLOWLIST.contains(&upper.as_str())
+        || [
+            "DOCKER_",
+            "COMPOSE_",
+            "BUILDKIT_",
+            "BUILDX_",
+            "LD_",
+            "DYLD_",
+        ]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+}
+
+/// The only variables of the agent's environment `docker compose` inherits:
+/// `PATH` to find the CLI and its plugins, `HOME` for `~/.docker` (contexts,
+/// registry credentials, CLI plugins) and the documented Docker CLI
+/// connection settings. Everything else - the agent token, Vault settings,
+/// the deployment hash - stays in the agent.
+const COMPOSE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_API_VERSION",
+];
+
+/// The only variables of the agent's environment git inherits: `PATH` and
+/// `HOME`, plus TLS trust and proxy settings an https fetch may need on a
+/// server.
+const GIT_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// The environment of a child process: the `allowlist` part of `inherited`,
+/// then `extra` (which wins).
+fn child_env(
+    inherited: impl IntoIterator<Item = (String, String)>,
+    allowlist: &[&str],
+    extra: &HashMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = inherited
+        .into_iter()
+        .filter(|(key, _)| allowlist.contains(&key.as_str()) && !extra.contains_key(key))
+        .collect();
+    let mut added: Vec<_> = extra.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    added.sort();
+    env.extend(added);
+    env
 }
 
 /// The host of a plain `https://host/path` URL: no credentials, no port
@@ -232,8 +313,15 @@ async fn run_git(
         .arg(dir)
         .args(git_auth_args(host, options))
         .args(args)
-        .env(TOKEN_ENV, token)
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_clear()
+        .envs(child_env(
+            std::env::vars(),
+            GIT_ENV_ALLOWLIST,
+            &HashMap::from([
+                (TOKEN_ENV.to_string(), token.to_string()),
+                ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+            ]),
+        ))
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(300), command.output())
@@ -344,6 +432,38 @@ pub async fn fetch_commit(
     Ok(())
 }
 
+/// One `docker compose` invocation of a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    /// `-f` files in order: the release compose file first (relative to the
+    /// workspace, so the compose project directory stays its directory),
+    /// then generated overrides (absolute paths outside the workspace).
+    pub files: Vec<String>,
+    /// `--env-file` files in order (a later one wins), absolute.
+    pub env_files: Vec<PathBuf>,
+    pub project: String,
+}
+
+impl Invocation {
+    /// The global compose arguments: `-p`, every `-f`, every `--env-file`.
+    fn args(&self) -> Vec<String> {
+        let mut args = vec!["-p".to_string(), self.project.clone()];
+        for file in &self.files {
+            args.push("-f".to_string());
+            args.push(file.clone());
+        }
+        for env_file in &self.env_files {
+            args.push("--env-file".to_string());
+            args.push(env_file.to_string_lossy().into_owned());
+        }
+        args
+    }
+
+    fn first_file(&self) -> &str {
+        self.files.first().map(String::as_str).unwrap_or_default()
+    }
+}
+
 /// Docker Compose, behind a trait so the release flow tests without Docker.
 #[async_trait::async_trait]
 pub trait Compose: Send + Sync {
@@ -352,6 +472,198 @@ pub trait Compose: Send + Sync {
     /// `docker compose -p <project> -f <file> up -d --wait` in `dir`: Ok only
     /// when the services are running and healthy.
     async fn up(&self, dir: &Path, file: &str, project: &str) -> Result<(), String>;
+
+    /// `docker compose <invocation> config --format json` in `dir`: the
+    /// resolved project. The default (for fakes) is an empty project, so no
+    /// service gets an override; [`DockerCompose`] runs the real command.
+    async fn config_with(&self, dir: &Path, invocation: &Invocation) -> Result<String, String> {
+        let _ = (dir, invocation);
+        Ok("{}".to_string())
+    }
+
+    /// [`Compose::build`] with every `-f` and `--env-file` of `invocation`.
+    /// The default calls [`Compose::build`] with the release compose file.
+    async fn build_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+        self.build(dir, invocation.first_file(), &invocation.project)
+            .await
+    }
+
+    /// [`Compose::up`] with every `-f` and `--env-file` of `invocation`.
+    /// The default calls [`Compose::up`] with the release compose file.
+    async fn up_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+        self.up(dir, invocation.first_file(), &invocation.project)
+            .await
+    }
+}
+
+/// The env file of release `sha`: next to its workspace, outside the build
+/// context.
+fn env_file_path(dir: &Path, sha: &str) -> PathBuf {
+    dir.join(format!("{sha}.env"))
+}
+
+/// The generated compose override of release `sha`, next to its workspace.
+fn override_path(dir: &Path, sha: &str) -> PathBuf {
+    dir.join(format!("{sha}.override.yml"))
+}
+
+/// One `KEY=value` line of a compose env file, written so compose reads the
+/// value back byte for byte: plain values as they are; otherwise single
+/// quotes (no interpolation, no escapes inside), or, for a value with a
+/// `'`, double quotes with `\`, `"` and `$` escaped.
+fn env_file_line(key: &str, value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:@+,%".contains(c));
+    if plain {
+        format!("{key}={value}\n")
+    } else if !value.contains('\'') {
+        format!("{key}='{value}'\n")
+    } else {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$");
+        format!("{key}=\"{escaped}\"\n")
+    }
+}
+
+/// The body of a release env file (keys sorted).
+fn env_file_body(env_vars: &HashMap<String, String>) -> String {
+    let mut keys: Vec<_> = env_vars.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .map(|key| env_file_line(key, &env_vars[key]))
+        .collect()
+}
+
+/// The services of a resolved compose project (`config --format json`) that
+/// are built from the repository (`build:`): the app's own services. Image-
+/// only services (a database, a proxy) do not get the release secrets.
+fn built_services(config_json: &str) -> Result<Vec<String>, String> {
+    let value: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|error| format!("docker compose config is not JSON: {error}"))?;
+    let mut names: Vec<String> = value
+        .get("services")
+        .and_then(|services| services.as_object())
+        .map(|services| {
+            services
+                .iter()
+                .filter(|(_, service)| service.get("build").is_some())
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    Ok(names)
+}
+
+/// The override for the built `services`: each gets the release env file as
+/// `env_file:`, so the container sees every release variable even when the
+/// compose file does not reference it. JSON is YAML, and serde quotes the
+/// names and the path.
+fn release_override(services: &[String], env_file: &Path) -> String {
+    let services: serde_json::Map<String, serde_json::Value> = services
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                serde_json::json!({ "env_file": [env_file.to_string_lossy()] }),
+            )
+        })
+        .collect();
+    let mut body = serde_json::to_string_pretty(&serde_json::json!({ "services": services }))
+        .unwrap_or_else(|_| "{}".to_string());
+    body.push('\n');
+    body
+}
+
+/// The `.env` compose itself reads from the project directory (the compose
+/// file's directory) when no `--env-file` is given. Passing `--env-file`
+/// turns that lookup off, so it is passed explicitly, first; it must stay
+/// inside the workspace (a repository symlink could point anywhere).
+async fn project_dotenv(
+    workspace: &Path,
+    compose_file: &str,
+) -> Result<Option<PathBuf>, StepError> {
+    let Some(project_dir) = workspace.join(compose_file).parent().map(Path::to_path_buf) else {
+        return Ok(None);
+    };
+    let dotenv = project_dir.join(".env");
+    if tokio::fs::symlink_metadata(&dotenv).await.is_err() {
+        return Ok(None);
+    }
+    let outside = || {
+        StepError::new(
+            "path_outside_workspace",
+            "the compose project's .env is not a file inside the release workspace",
+        )
+    };
+    let real = tokio::fs::canonicalize(&dotenv)
+        .await
+        .map_err(|_| outside())?;
+    let root = tokio::fs::canonicalize(workspace)
+        .await
+        .map_err(|_| outside())?;
+    if !real.starts_with(&root) || !real.is_file() {
+        return Err(outside());
+    }
+    Ok(Some(real))
+}
+
+/// The compose invocation for the release in `workspace` (named `sha`):
+/// the release compose file plus the generated override (written to the
+/// releases `dir`), the project's own `.env` (if any) and `env_file`.
+#[allow(clippy::too_many_arguments)]
+async fn prepare(
+    compose: &dyn Compose,
+    dir: &Path,
+    workspace: &Path,
+    sha: &str,
+    compose_file: &str,
+    project: &str,
+    env_file: &Path,
+) -> Result<Invocation, String> {
+    let mut env_files = Vec::new();
+    if let Some(dotenv) = project_dotenv(workspace, compose_file)
+        .await
+        .map_err(|error| error.message)?
+    {
+        env_files.push(dotenv);
+    }
+    env_files.push(env_file.to_path_buf());
+    let mut invocation = Invocation {
+        files: vec![compose_file.to_string()],
+        env_files,
+        project: project.to_string(),
+    };
+    let config = compose.config_with(workspace, &invocation).await?;
+    let services = built_services(&config)?;
+    let overlay = override_path(dir, sha);
+    let name = format!("{sha}.override.yml");
+    write_inside(
+        dir,
+        &name,
+        release_override(&services, env_file).as_bytes(),
+        0o600,
+    )
+    .await
+    .map_err(|error| error.message)?;
+    invocation
+        .files
+        .push(overlay.to_string_lossy().into_owned());
+    Ok(invocation)
+}
+
+/// A release file in the releases dir: `<sha>`, `<sha>.env` or
+/// `<sha>.override.yml`; returns the SHA.
+fn release_sha_of(name: &str) -> Option<&str> {
+    let sha = name
+        .strip_suffix(".env")
+        .or_else(|| name.strip_suffix(".override.yml"))
+        .unwrap_or(name);
+    (sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(sha)
 }
 
 /// The outcome of a successful release.
@@ -423,8 +735,8 @@ fn tail(text: &str, max: usize) -> String {
 
 const CURRENT: &str = "current";
 
-/// N3a F2: a release workspace holds source and `.env`; only the owning user
-/// may read it.
+/// A release workspace holds source; only the owning user may read
+/// it.
 #[cfg(unix)]
 async fn private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -492,26 +804,45 @@ pub async fn run(
     for file in &request.files {
         write_inside(&workspace, &file.path, file.content.as_bytes(), 0o644).await?;
     }
-    if !request.env_vars.is_empty() {
-        let mut keys: Vec<_> = request.env_vars.keys().collect();
-        keys.sort();
-        let body: String = keys
-            .into_iter()
-            .map(|key| format!("{key}={}\n", request.env_vars[key]))
-            .collect();
-        write_inside(&workspace, ".env", body.as_bytes(), 0o600).await?;
-    }
+    // `env_vars` are not written into the workspace: the workspace is the
+    // build context, so a `.env` there would be copied into the image (and
+    // served as a file by a static site). They go next to it instead.
+    let env_file = env_file_path(&dir, &request.commit);
+    write_inside(
+        &dir,
+        &format!("{}.env", request.commit),
+        env_file_body(&request.env_vars).as_bytes(),
+        0o600,
+    )
+    .await?;
+    let remove_release_files = || async {
+        let _ = tokio::fs::remove_file(&env_file).await;
+        let _ = tokio::fs::remove_file(override_path(&dir, &request.commit)).await;
+    };
 
-    if let Err(output) = compose
-        .build(&workspace, &request.compose_file, &project)
-        .await
+    let invocation = match prepare(
+        compose,
+        &dir,
+        &workspace,
+        &request.commit,
+        &request.compose_file,
+        &project,
+        &env_file,
+    )
+    .await
     {
+        Ok(invocation) => invocation,
+        Err(output) => {
+            remove_release_files().await;
+            return Err(StepError::new("build_failed", tail(&scrub(output), 4000)));
+        }
+    };
+    if let Err(output) = compose.build_with(&workspace, &invocation).await {
+        // Nothing of this release runs: its secrets need not stay on disk.
+        remove_release_files().await;
         return Err(StepError::new("build_failed", tail(&scrub(output), 4000)));
     }
-    if let Err(output) = compose
-        .up(&workspace, &request.compose_file, &project)
-        .await
-    {
+    if let Err(output) = compose.up_with(&workspace, &invocation).await {
         let reason = tail(&scrub(output), 4000);
         let Some(previous) = previous else {
             return Err(StepError::new(
@@ -519,10 +850,25 @@ pub async fn run(
                 format!("{reason}\nno previous version to roll back to"),
             ));
         };
-        return match compose
-            .up(&dir.join(&previous), &request.compose_file, &project)
-            .await
+        // The rollback starts the previous code with the env of THIS request:
+        // the control plane sends the current secrets with every release, and
+        // a secret rotated since the previous release must not come back.
+        let previous_workspace = dir.join(&previous);
+        let rollback = match prepare(
+            compose,
+            &dir,
+            &previous_workspace,
+            &previous,
+            &request.compose_file,
+            &project,
+            &env_file,
+        )
+        .await
         {
+            Ok(invocation) => compose.up_with(&previous_workspace, &invocation).await,
+            Err(output) => Err(output),
+        };
+        return match rollback {
             Ok(()) => Err(StepError::new(
                 "start_failed",
                 format!("{reason}\nrolled back to {previous}"),
@@ -540,17 +886,25 @@ pub async fn run(
     tokio::fs::write(dir.join(CURRENT), format!("{}\n", request.commit))
         .await
         .map_err(|error| StepError::new("write_failed", format!("current: {error}")))?;
-    // Keep the running workspace and the one before it (one rollback).
+    // Keep the running release and the one before it (one rollback): their
+    // workspaces, env files and overrides. Only release entries (named by a
+    // full commit SHA) are pruned.
     if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let keep =
-                name == CURRENT || name == request.commit || Some(&name) == previous.as_ref();
-            // Only release workspaces (named by a full commit SHA) are pruned.
-            let workspace =
-                name.len() == 40 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if !keep && workspace && entry.path().is_dir() {
+            let Some(sha) = release_sha_of(&name) else {
+                continue;
+            };
+            if sha == request.commit || Some(sha) == previous.as_deref() {
+                continue;
+            }
+            let Ok(meta) = tokio::fs::symlink_metadata(entry.path()).await else {
+                continue;
+            };
+            if name == sha && meta.is_dir() {
                 let _ = tokio::fs::remove_dir_all(entry.path()).await;
+            } else if name != sha && meta.is_file() {
+                let _ = tokio::fs::remove_file(entry.path()).await;
             }
         }
     }
@@ -654,13 +1008,27 @@ impl BuildReleaseCommand {
 /// The real Docker Compose (`docker compose` CLI).
 pub struct DockerCompose;
 
-impl DockerCompose {
-    async fn compose(dir: &Path, args: &[&str], timeout_secs: u64) -> Result<(), String> {
-        let mut command = tokio::process::Command::new("docker");
+/// A compose CLI at `program` (`docker` in production; a fake in tests).
+struct CliCompose<'a> {
+    program: &'a Path,
+}
+
+impl CliCompose<'_> {
+    /// Run `<program> compose <args>` in `dir` with an empty environment
+    /// plus [`COMPOSE_ENV_ALLOWLIST`]; Ok carries stdout. Release values come
+    /// from the `--env-file` arguments, never from this environment.
+    async fn run(&self, dir: &Path, args: &[String], timeout_secs: u64) -> Result<String, String> {
+        let mut command = tokio::process::Command::new(self.program);
         command
             .current_dir(dir)
             .arg("compose")
             .args(args)
+            .env_clear()
+            .envs(child_env(
+                std::env::vars(),
+                COMPOSE_ENV_ALLOWLIST,
+                &HashMap::new(),
+            ))
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         let output = tokio::time::timeout(
@@ -676,29 +1044,45 @@ impl DockerCompose {
         })?
         .map_err(|error| format!("docker compose could not start: {error}"))?;
         if output.status.success() {
-            Ok(())
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
             Err(text)
         }
     }
+
+    fn with(invocation: &Invocation, tail: &[&str]) -> Vec<String> {
+        let mut args = invocation.args();
+        args.extend(tail.iter().map(|arg| arg.to_string()));
+        args
+    }
 }
 
 #[async_trait::async_trait]
-impl Compose for DockerCompose {
+impl Compose for CliCompose<'_> {
     async fn build(&self, dir: &Path, file: &str, project: &str) -> Result<(), String> {
-        Self::compose(dir, &["-p", project, "-f", file, "build"], 1200).await
+        self.build_with(dir, &plain_invocation(file, project)).await
     }
 
     async fn up(&self, dir: &Path, file: &str, project: &str) -> Result<(), String> {
-        Self::compose(
-            dir,
+        self.up_with(dir, &plain_invocation(file, project)).await
+    }
+
+    async fn config_with(&self, dir: &Path, invocation: &Invocation) -> Result<String, String> {
+        let args = Self::with(invocation, &["config", "--format", "json"]);
+        self.run(dir, &args, 120).await
+    }
+
+    async fn build_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+        let args = Self::with(invocation, &["build"]);
+        self.run(dir, &args, 1200).await.map(|_| ())
+    }
+
+    async fn up_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+        let args = Self::with(
+            invocation,
             &[
-                "-p",
-                project,
-                "-f",
-                file,
                 "up",
                 "-d",
                 "--remove-orphans",
@@ -706,9 +1090,47 @@ impl Compose for DockerCompose {
                 "--wait-timeout",
                 "180",
             ],
-            300,
-        )
-        .await
+        );
+        self.run(dir, &args, 300).await.map(|_| ())
+    }
+}
+
+fn plain_invocation(file: &str, project: &str) -> Invocation {
+    Invocation {
+        files: vec![file.to_string()],
+        env_files: Vec::new(),
+        project: project.to_string(),
+    }
+}
+
+impl DockerCompose {
+    fn cli() -> CliCompose<'static> {
+        CliCompose {
+            program: Path::new("docker"),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Compose for DockerCompose {
+    async fn build(&self, dir: &Path, file: &str, project: &str) -> Result<(), String> {
+        Self::cli().build(dir, file, project).await
+    }
+
+    async fn up(&self, dir: &Path, file: &str, project: &str) -> Result<(), String> {
+        Self::cli().up(dir, file, project).await
+    }
+
+    async fn config_with(&self, dir: &Path, invocation: &Invocation) -> Result<String, String> {
+        Self::cli().config_with(dir, invocation).await
+    }
+
+    async fn build_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+        Self::cli().build_with(dir, invocation).await
+    }
+
+    async fn up_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+        Self::cli().up_with(dir, invocation).await
     }
 }
 
@@ -1036,16 +1458,14 @@ mod tests {
             std::fs::read_to_string(ws.join("Dockerfile")).unwrap(),
             "FROM node:22@sha256:abc\n"
         );
-        let env = std::fs::read_to_string(ws.join(".env")).unwrap();
+        assert!(!ws.join(".env").exists(), "no .env in the build context");
+        let env_file = releases_dir(&base, "shop").join(format!("{first}.env"));
+        let env = std::fs::read_to_string(&env_file).unwrap();
         assert!(env.contains("STRIPE_KEY=sk_live_value"), "{env}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(ws.join(".env"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = std::fs::metadata(&env_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
         assert_eq!(
@@ -1382,5 +1802,651 @@ mod tests {
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&releases), 0o700, "releases dir {releases:?}");
         assert_eq!(mode(&releases.join(&first)), 0o700, "workspace");
+    }
+
+    // --- release env: outside the build context, never the agent's env ----
+
+    /// The release workspace is the build context: a `.env` written there is
+    /// copied into the image (and served as a file by a static site).
+    #[tokio::test]
+    async fn a_release_writes_no_env_file_into_the_workspace() {
+        let (url, first, _) = source_repo();
+        let base = temp("base-noenv");
+        run(
+            &release_request(&url, &first),
+            &base,
+            &FakeCompose::default(),
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let ws = releases_dir(&base, "shop").join(&first);
+        assert!(ws.join("Dockerfile").is_file(), "the release ran");
+        assert!(!ws.join(".env").exists(), "no .env in the build context");
+        assert!(
+            files_containing(&ws, "sk_live_value").is_empty(),
+            "no env value inside the workspace: {:?}",
+            files_containing(&ws, "sk_live_value")
+        );
+    }
+
+    /// The agent's own environment (its token, Vault settings, the
+    /// deployment hash) is not passed on; the allowlist and the extra
+    /// variables are, and the extra ones win.
+    #[test]
+    fn a_child_gets_only_the_allowlist_and_the_release_env() {
+        let inherited = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/root"),
+            ("DOCKER_HOST", "tcp://127.0.0.1:2375"),
+            ("AGENT_TOKEN", "agent-secret"),
+            ("AGENT_ID", "agent-1"),
+            ("DEPLOYMENT_HASH", "dep"),
+            ("STATUS_PANEL_PASSWORD", "panel-secret"),
+            ("VAULT_TOKEN", "vault-secret"),
+            ("STRIPE_KEY", "agent-side-value"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let extra = HashMap::from([("STRIPE_KEY".to_string(), "release-value".to_string())]);
+        let env: HashMap<_, _> = child_env(inherited, COMPOSE_ENV_ALLOWLIST, &extra)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            env,
+            HashMap::from([
+                ("PATH".to_string(), "/usr/bin".to_string()),
+                ("HOME".to_string(), "/root".to_string()),
+                (
+                    "DOCKER_HOST".to_string(),
+                    "tcp://127.0.0.1:2375".to_string()
+                ),
+                ("STRIPE_KEY".to_string(), "release-value".to_string()),
+            ])
+        );
+    }
+
+    /// Release env names that would steer the Docker CLI itself (its daemon,
+    /// its config, the loader) are refused before anything runs.
+    #[test]
+    fn env_names_that_steer_docker_are_refused() {
+        for key in [
+            "PATH",
+            "HOME",
+            "DOCKER_HOST",
+            "DOCKER_CONFIG",
+            "COMPOSE_FILE",
+            "COMPOSE_PROJECT_NAME",
+            "BUILDKIT_PROGRESS",
+            "BUILDX_BUILDER",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "docker_host",
+        ] {
+            let mut r = request();
+            r.env_vars.insert(key.into(), "x".into());
+            assert_eq!(validate(&r).unwrap_err().code, "invalid_payload", "{key}");
+        }
+        let mut r = request();
+        r.env_vars
+            .insert("DATABASE_URL".into(), "postgres://x".into());
+        assert_eq!(validate(&r), Ok(()));
+    }
+
+    /// Parse `env` output (one `KEY=VALUE` per line; no value has a newline).
+    fn parse_env(text: &str) -> HashMap<String, String> {
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// git runs without the agent's environment: only the allowlist, the
+    /// token variable for the credential helper and `GIT_TERMINAL_PROMPT`.
+    #[tokio::test]
+    async fn git_runs_without_the_agent_environment() {
+        assert!(
+            std::env::var("CARGO_MANIFEST_DIR").is_ok(),
+            "precondition: the test process has a variable outside the allowlist"
+        );
+        let dir = temp("git-env");
+        let out = run_git(
+            &dir,
+            &["-c", "alias.envdump=!/usr/bin/env", "envdump"],
+            "localhost",
+            "ghs_secret_token_value",
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let env = parse_env(&out);
+        assert!(
+            !env.contains_key("CARGO_MANIFEST_DIR"),
+            "the parent's environment leaked into git: {env:?}"
+        );
+        assert_eq!(
+            env.get(TOKEN_ENV).map(String::as_str),
+            Some("[REDACTED]"),
+            "the helper's token variable is there (scrubbed in output)"
+        );
+        assert_eq!(
+            env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    /// Values that unquoted `.env` parsing would mangle.
+    fn tricky_values() -> HashMap<String, String> {
+        HashMap::from([
+            ("V_PLAIN".to_string(), "sk_live_value".to_string()),
+            ("V_DOLLAR".to_string(), "p$ss".to_string()),
+            ("V_BRACES".to_string(), "a${HOME}b".to_string()),
+            ("V_HASH".to_string(), "x #y".to_string()),
+            ("V_SINGLE".to_string(), "'quoted'".to_string()),
+            ("V_DOUBLE".to_string(), "\"dq".to_string()),
+            ("V_SPACES".to_string(), "  trail  ".to_string()),
+            ("V_EMPTY".to_string(), String::new()),
+            (
+                "V_ALL".to_string(),
+                r#"it's $HOME ${HOME} "dq" back\slash \n #c "#.to_string(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn env_file_lines_quote_what_compose_would_otherwise_parse() {
+        assert_eq!(env_file_line("A", "sk_live_value"), "A=sk_live_value\n");
+        assert_eq!(env_file_line("A", "p$ss #x"), "A='p$ss #x'\n");
+        assert_eq!(env_file_line("A", ""), "A=''\n");
+        assert_eq!(
+            env_file_line("A", r#"it's $H "q" \b"#),
+            "A=\"it's \\$H \\\"q\\\" \\\\b\"\n"
+        );
+    }
+
+    #[test]
+    fn the_override_gives_only_built_services_the_env_file() {
+        let config = r#"{"services":{"web":{"build":{"context":"."}},"db":{"image":"postgres"},"worker":{"build":{}}}}"#;
+        let services = built_services(config).unwrap();
+        assert_eq!(services, vec!["web".to_string(), "worker".to_string()]);
+        let body = release_override(&services, Path::new("/srv/.releases/shop/abc.env"));
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"services": {
+                "web": {"env_file": ["/srv/.releases/shop/abc.env"]},
+                "worker": {"env_file": ["/srv/.releases/shop/abc.env"]},
+            }})
+        );
+        assert!(built_services("not json").is_err());
+    }
+
+    /// The compose project's own `.env` (next to the compose file) is passed
+    /// on only when it is a file inside the workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_project_dotenv_must_stay_inside_the_workspace() {
+        let ws = temp("dotenv");
+        std::fs::create_dir_all(ws.join(".stacker")).unwrap();
+        assert_eq!(
+            project_dotenv(&ws, ".stacker/docker-compose.yml")
+                .await
+                .unwrap(),
+            None
+        );
+        std::fs::write(ws.join(".stacker/.env"), "A=1\n").unwrap();
+        let found = project_dotenv(&ws, ".stacker/docker-compose.yml")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(found.ends_with(".stacker/.env"), "{found:?}");
+        std::fs::remove_file(ws.join(".stacker/.env")).unwrap();
+        let outside = temp("dotenv-outside").join("agent.env");
+        std::fs::write(&outside, "AGENT_TOKEN=x\n").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join(".stacker/.env")).unwrap();
+        let error = project_dotenv(&ws, ".stacker/docker-compose.yml")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "path_outside_workspace");
+    }
+
+    /// A Compose that records every invocation of the release flow.
+    #[derive(Default)]
+    struct InvocationCompose {
+        seen: std::sync::Mutex<Vec<(String, Invocation)>>,
+        fail_up_for: Vec<String>,
+    }
+
+    impl InvocationCompose {
+        fn seen(&self) -> Vec<(String, Invocation)> {
+            self.seen.lock().unwrap().clone()
+        }
+        fn record(&self, step: &str, dir: &Path, invocation: &Invocation) -> String {
+            let c = commit_of(dir);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((format!("{step} {}", &c[..7]), invocation.clone()));
+            c
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Compose for InvocationCompose {
+        async fn build(&self, _dir: &Path, _file: &str, _project: &str) -> Result<(), String> {
+            Err("build without the release invocation".into())
+        }
+        async fn up(&self, _dir: &Path, _file: &str, _project: &str) -> Result<(), String> {
+            Err("up without the release invocation".into())
+        }
+        async fn config_with(&self, dir: &Path, invocation: &Invocation) -> Result<String, String> {
+            self.record("config", dir, invocation);
+            Ok(r#"{"services":{"app":{"build":{}},"db":{"image":"postgres"}}}"#.into())
+        }
+        async fn build_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+            self.record("build", dir, invocation);
+            Ok(())
+        }
+        async fn up_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+            let c = self.record("up", dir, invocation);
+            if self.fail_up_for.contains(&c) {
+                Err("unhealthy".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn path_string(path: PathBuf) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Every compose call - config, build, up and the rollback - carries the
+    /// release env file; the rollback starts the previous workspace with its
+    /// own override and the env file of the current request.
+    #[tokio::test]
+    async fn every_compose_call_carries_the_release_env_file() {
+        let (url, first, second) = source_repo();
+        let base = temp("base-envcalls");
+        let dir = releases_dir(&base, "shop");
+        run(
+            &release_request(&url, &first),
+            &base,
+            &InvocationCompose::default(),
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let compose = InvocationCompose {
+            fail_up_for: vec![second.clone()],
+            ..Default::default()
+        };
+        let error = run(&release_request(&url, &second), &base, &compose, TEST_GIT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "start_failed", "{error:?}");
+        let env_file = env_file_path(&dir, &second);
+        let new = |overlay: bool| Invocation {
+            files: if overlay {
+                vec![
+                    ".stacker/docker-compose.yml".to_string(),
+                    path_string(override_path(&dir, &second)),
+                ]
+            } else {
+                vec![".stacker/docker-compose.yml".to_string()]
+            },
+            env_files: vec![env_file.clone()],
+            project: "shop".to_string(),
+        };
+        let rollback = |overlay: bool| Invocation {
+            files: if overlay {
+                vec![
+                    ".stacker/docker-compose.yml".to_string(),
+                    path_string(override_path(&dir, &first)),
+                ]
+            } else {
+                vec![".stacker/docker-compose.yml".to_string()]
+            },
+            env_files: vec![env_file.clone()],
+            project: "shop".to_string(),
+        };
+        assert_eq!(
+            compose.seen(),
+            vec![
+                (format!("config {}", &second[..7]), new(false)),
+                (format!("build {}", &second[..7]), new(true)),
+                (format!("up {}", &second[..7]), new(true)),
+                (format!("config {}", &first[..7]), rollback(false)),
+                (format!("up {}", &first[..7]), rollback(true)),
+            ]
+        );
+        let overlay: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(override_path(&dir, &first)).unwrap())
+                .unwrap();
+        assert_eq!(
+            overlay["services"]["app"]["env_file"],
+            serde_json::json!([path_string(env_file)]),
+            "the built service gets the env file"
+        );
+        assert!(
+            overlay["services"].get("db").is_none(),
+            "an image-only service gets nothing: {overlay}"
+        );
+    }
+
+    /// A release that does not build leaves no env file of its own behind.
+    #[tokio::test]
+    async fn a_failed_build_leaves_no_release_secrets_on_disk() {
+        let (url, first, second) = source_repo();
+        let base = temp("base-buildfail-env");
+        run(
+            &release_request(&url, &first),
+            &base,
+            &FakeCompose::default(),
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let mut request = release_request(&url, &second);
+        request
+            .env_vars
+            .insert("STRIPE_KEY".into(), "sk_second_release".into());
+        let compose = FakeCompose {
+            fail_build_for: Some(second.clone()),
+            ..Default::default()
+        };
+        let error = run(&request, &base, &compose, TEST_GIT).await.unwrap_err();
+        assert_eq!(error.code, "build_failed");
+        let dir = releases_dir(&base, "shop");
+        assert!(!env_file_path(&dir, &second).exists());
+        assert!(!override_path(&dir, &second).exists());
+        assert!(files_containing(&base, "sk_second_release").is_empty());
+        assert!(
+            env_file_path(&dir, &first).is_file(),
+            "the running one stays"
+        );
+    }
+
+    /// Pruning removes the env file and the override of an old release with
+    /// its workspace, and nothing that is not named by a release SHA.
+    #[tokio::test]
+    async fn pruning_removes_the_env_files_of_old_releases() {
+        let src = temp("src-prune-env");
+        git(&src, &["init", "-q"]);
+        git(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let mut shas = Vec::new();
+        for v in ["v1", "v2", "v3"] {
+            std::fs::write(src.join("app.js"), v).unwrap();
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-qm", v]);
+            shas.push(git(&src, &["rev-parse", "HEAD"]));
+        }
+        let url = format!("file://{}", src.display());
+        let base = temp("base-prune-env");
+        let dir = releases_dir(&base, "shop");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.env"), "kept").unwrap();
+        for sha in &shas {
+            run(
+                &release_request(&url, sha),
+                &base,
+                &FakeCompose::default(),
+                TEST_GIT,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!env_file_path(&dir, &shas[0]).exists());
+        assert!(!override_path(&dir, &shas[0]).exists());
+        for sha in &shas[1..] {
+            assert!(env_file_path(&dir, sha).is_file(), "{sha}");
+            assert!(override_path(&dir, sha).is_file(), "{sha}");
+        }
+        assert!(dir.join("notes.env").is_file(), "not a release file");
+    }
+
+    /// A compose CLI that logs its arguments and environment, for the real
+    /// child process path. Answers `config` with one built and one image
+    /// service.
+    #[cfg(unix)]
+    fn fake_compose_cli(log: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(log).unwrap();
+        let program = log.join("docker");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}/args.txt'\necho '--' >> '{log}/args.txt'\n/usr/bin/env > '{log}/env.txt'\ncase \" $* \" in *\" config \"*) echo '{{\"services\":{{\"app\":{{\"build\":{{}}}},\"db\":{{\"image\":\"postgres\"}}}}}}';; esac\n",
+            log = log.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// The real child process: `docker compose` gets `--env-file` with the
+    /// release env file and the override with `-f`; its environment has
+    /// neither the release values nor the agent's own variables (cargo sets
+    /// `CARGO_MANIFEST_DIR` for this test process).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_compose_cli_gets_the_env_file_and_not_the_agent_environment() {
+        assert!(
+            std::env::var("CARGO_MANIFEST_DIR").is_ok(),
+            "precondition: the test process has a variable outside the allowlist"
+        );
+        let (url, first, _) = source_repo();
+        let base = temp("base-cli");
+        let log = temp("cli-log");
+        let program = fake_compose_cli(&log);
+        run(
+            &release_request(&url, &first),
+            &base,
+            &CliCompose { program: &program },
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let dir = releases_dir(&base, "shop");
+        let env_file = path_string(env_file_path(&dir, &first));
+        let overlay = path_string(override_path(&dir, &first));
+        let text = std::fs::read_to_string(log.join("args.txt")).unwrap();
+        let calls: Vec<Vec<&str>> = text
+            .split("--\n")
+            .filter(|call| !call.is_empty())
+            .map(|call| call.lines().collect())
+            .collect();
+        let head = |overlay_too: bool| {
+            let mut head = vec!["compose", "-p", "shop", "-f", ".stacker/docker-compose.yml"];
+            if overlay_too {
+                head.extend(["-f", overlay.as_str()]);
+            }
+            head.extend(["--env-file", env_file.as_str()]);
+            head
+        };
+        let with = |overlay_too: bool, tail: &[&'static str]| {
+            let mut call = head(overlay_too);
+            call.extend_from_slice(tail);
+            call
+        };
+        assert_eq!(
+            calls,
+            vec![
+                with(false, &["config", "--format", "json"]),
+                with(true, &["build"]),
+                with(
+                    true,
+                    &[
+                        "up",
+                        "-d",
+                        "--remove-orphans",
+                        "--wait",
+                        "--wait-timeout",
+                        "180"
+                    ]
+                ),
+            ]
+        );
+        let env = parse_env(&std::fs::read_to_string(log.join("env.txt")).unwrap());
+        assert!(
+            !env.contains_key("CARGO_MANIFEST_DIR"),
+            "the parent's environment leaked: {env:?}"
+        );
+        assert!(
+            !env.contains_key("STRIPE_KEY"),
+            "values come from the file only"
+        );
+        for key in env.keys() {
+            assert!(
+                COMPOSE_ENV_ALLOWLIST.contains(&key.as_str())
+                    // set by the shell running the fake itself
+                    || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&key.as_str()),
+                "unexpected variable {key}"
+            );
+        }
+    }
+
+    fn docker(args: &[&str]) -> std::process::Output {
+        std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("docker CLI")
+    }
+
+    /// The real `docker compose config` (no daemon needed) reads the release
+    /// env file back byte for byte, both for `${VAR}` interpolation
+    /// (`--env-file`) and for the container (`env_file:` in the override).
+    #[tokio::test]
+    #[ignore = "needs the docker CLI with the compose plugin"]
+    async fn real_compose_reads_the_env_file_verbatim() {
+        let dir = temp("real-compose");
+        std::fs::create_dir_all(dir.join(".stacker")).unwrap();
+        std::fs::write(
+            dir.join(".stacker/docker-compose.yml"),
+            "services:\n  app:\n    build: {context: ..}\n    environment:\n      I_ALL: \"${V_ALL}\"\n      I_BRACES: \"${V_BRACES}\"\n",
+        )
+        .unwrap();
+        let values = tricky_values();
+        let env_file = dir.join("release.env");
+        std::fs::write(&env_file, env_file_body(&values)).unwrap();
+        let cli = CliCompose {
+            program: Path::new("docker"),
+        };
+        let base = Invocation {
+            files: vec![".stacker/docker-compose.yml".to_string()],
+            env_files: vec![env_file.clone()],
+            project: "shop".to_string(),
+        };
+        let services = built_services(&cli.config_with(&dir, &base).await.unwrap()).unwrap();
+        assert_eq!(services, vec!["app".to_string()]);
+        let overlay = dir.join("override.yml");
+        std::fs::write(&overlay, release_override(&services, &env_file)).unwrap();
+        let mut invocation = base.clone();
+        invocation.files.push(path_string(overlay));
+        let config: serde_json::Value =
+            serde_json::from_str(&cli.config_with(&dir, &invocation).await.unwrap()).unwrap();
+        let environment = &config["services"]["app"]["environment"];
+        // `config` prints a literal `$` as `$$`.
+        let shown = |value: &str| serde_json::Value::String(value.replace('$', "$$"));
+        for (key, value) in &values {
+            assert_eq!(environment[key], shown(value), "{key} via env_file");
+        }
+        assert_eq!(
+            environment["I_ALL"],
+            shown(&values["V_ALL"]),
+            "interpolated"
+        );
+        assert_eq!(environment["I_BRACES"], shown(&values["V_BRACES"]));
+    }
+
+    /// Removes the compose project of a real-Docker test, even on panic.
+    struct DockerProject(String);
+
+    impl Drop for DockerProject {
+        fn drop(&mut self) {
+            let label = format!("label=com.docker.compose.project={}", self.0);
+            let ids = docker(&["ps", "-aq", "--filter", &label]);
+            for id in String::from_utf8_lossy(&ids.stdout).split_whitespace() {
+                let _ = docker(&["rm", "-f", id]);
+            }
+            let reference = format!("reference={}-*", self.0);
+            let images = docker(&["image", "ls", "-q", "--filter", &reference]);
+            for id in String::from_utf8_lossy(&images.stdout).split_whitespace() {
+                let _ = docker(&["rmi", "-f", id]);
+            }
+            let _ = docker(&["network", "rm", &format!("{}_default", self.0)]);
+        }
+    }
+
+    fn real_request(url: &str, commit: &str, app: &str, env: HashMap<String, String>) -> Request {
+        Request {
+            app_code: app.into(),
+            repo_url: url.into(),
+            commit: commit.into(),
+            git_token: "ghs_secret_token_value".into(),
+            files: vec![
+                ReleaseFile {
+                    path: ".stacker/Dockerfile".into(),
+                    content: "FROM busybox:1.36\nWORKDIR /app\nCOPY . /app\nCMD [\"sleep\", \"600\"]\n"
+                        .into(),
+                },
+                ReleaseFile {
+                    path: ".stacker/docker-compose.yml".into(),
+                    content: "services:\n  app:\n    build:\n      context: ..\n      dockerfile: .stacker/Dockerfile\n    environment:\n      I_ALL: \"${V_ALL}\"\n".into(),
+                },
+            ],
+            env_vars: env,
+            compose_file: ".stacker/docker-compose.yml".into(),
+        }
+    }
+
+    /// Real Docker: the release secrets reach the running container (via the
+    /// override's `env_file:` and via `${VAR}`), and nothing of them is in
+    /// the image - no `.env` in the copied build context, no value in a
+    /// layer, the history or the image config.
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and the busybox:1.36 image"]
+    async fn real_release_secrets_reach_the_container_and_not_the_image() {
+        let (url, first, _) = source_repo();
+        let app = format!("brtest{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let _cleanup = DockerProject(app.clone());
+        let values = tricky_values();
+        run(
+            &real_request(&url, &first, &app, values.clone()),
+            &temp("base-real"),
+            &DockerCompose,
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let container = format!("{app}-app-1");
+        let printenv = |key: &str| {
+            let out = docker(&["exec", &container, "printenv", key]);
+            assert!(out.status.success(), "printenv {key}: {out:?}");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.strip_suffix('\n').unwrap_or(&text).to_string()
+        };
+        for (key, value) in &values {
+            assert_eq!(&printenv(key), value, "{key} in the container");
+        }
+        assert_eq!(printenv("I_ALL"), values["V_ALL"], "interpolated");
+
+        let image = format!("{app}-app");
+        let out = docker(&[
+            "run",
+            "--rm",
+            "--entrypoint",
+            "sh",
+            &image,
+            "-c",
+            "test ! -e /app/.env && ! grep -rq sk_live_value /app",
+        ]);
+        assert!(out.status.success(), "the image has the env: {out:?}");
+        for args in [
+            vec!["history", "--no-trunc", image.as_str()],
+            vec!["image", "inspect", image.as_str()],
+        ] {
+            let out = docker(&args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(!text.contains("sk_live_value"), "{args:?}: {text}");
+        }
     }
 }
