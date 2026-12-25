@@ -2428,7 +2428,10 @@ mod tests {
         }
         assert_eq!(printenv("I_ALL"), values["V_ALL"], "interpolated");
 
-        let image = format!("{app}-app");
+        // The image the container actually runs, whatever its name.
+        let out = docker(&["inspect", "--format", "{{.Image}}", &container]);
+        assert!(out.status.success(), "inspect {container}: {out:?}");
+        let image = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let out = docker(&[
             "run",
             "--rm",
