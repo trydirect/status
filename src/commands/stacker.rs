@@ -7334,13 +7334,230 @@ async fn handle_build_release(
 }
 
 /// Handle deploy_app command - uses docker compose to deploy a new app/service
+/// One compose subcommand of `deploy_app`, behind a trait so the pull →
+/// stop/rm → up order tests without Docker.
+#[cfg(feature = "docker")]
+#[async_trait::async_trait]
+trait DeployCompose: Send + Sync {
+    /// `<compose> -f <file> <args>` in the compose directory, with `envs`
+    /// added to the process environment.
+    async fn run(
+        &self,
+        args: Vec<String>,
+        envs: Vec<(String, std::ffi::OsString)>,
+    ) -> std::io::Result<std::process::Output>;
+}
+
+/// The real compose CLI (`docker compose` or `docker-compose`).
+#[cfg(feature = "docker")]
+struct CliDeployCompose<'a> {
+    program: &'a str,
+    base_args: &'a [String],
+    compose_file: &'a str,
+    compose_dir: &'a str,
+}
+
+#[cfg(feature = "docker")]
+#[async_trait::async_trait]
+impl DeployCompose for CliDeployCompose<'_> {
+    async fn run(
+        &self,
+        args: Vec<String>,
+        envs: Vec<(String, std::ffi::OsString)>,
+    ) -> std::io::Result<std::process::Output> {
+        let mut cmd = tokio::process::Command::new(self.program);
+        cmd.args(self.base_args)
+            .arg("-f")
+            .arg(self.compose_file)
+            .args(&args)
+            .current_dir(self.compose_dir);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.output().await
+    }
+}
+
+/// What `run_deploy_compose_steps` does for one `deploy_app`.
+#[cfg(feature = "docker")]
+struct DeployComposeSteps<'a> {
+    deployment_hash: &'a str,
+    app_code: &'a str,
+    service_key: &'a str,
+    pull: bool,
+    /// A failed pull aborts the deploy before the running container is
+    /// touched. False only for a service compose builds itself (`build:`
+    /// and no requested image): there is nothing to pull and `up` builds it.
+    pull_failure_is_fatal: bool,
+    /// The image being pulled, for the error message.
+    pull_image: Option<&'a str>,
+    /// `DOCKER_CONFIG` holding the registry login for the pull.
+    docker_config: Option<&'a std::path::Path>,
+    force_recreate: bool,
+    env_vars: Option<&'a std::collections::HashMap<String, String>>,
+}
+
+/// Pull the target service's image (if asked), then stop and remove the
+/// running container (if `force_recreate`), then `up -d`.
+///
+/// `Err` means the pull of the image failed and nothing was stopped,
+/// removed or started: the running container still serves the old version.
+/// Before this guard a failed pull only logged a warning, so a deploy of a
+/// tag missing from the registry removed the running container and the
+/// following `up` failed, leaving the app down.
+#[cfg(feature = "docker")]
+async fn run_deploy_compose_steps(
+    compose: &dyn DeployCompose,
+    steps: &DeployComposeSteps<'_>,
+    errors: &mut Vec<CommandError>,
+) -> Result<std::io::Result<std::process::Output>, CommandError> {
+    let target = compose_target_service(steps.service_key);
+
+    // Step 1: Pull the image if requested
+    if steps.pull {
+        tracing::info!(
+            deployment_hash = %steps.deployment_hash,
+            app_code = %steps.app_code,
+            "Pulling docker image for service"
+        );
+        let mut args = vec!["pull".to_string()];
+        args.extend(target.iter().cloned());
+        let mut envs = Vec::new();
+        if let Some(dir) = steps.docker_config {
+            envs.push(("DOCKER_CONFIG".to_string(), dir.as_os_str().to_owned()));
+        }
+
+        let failure = match compose.run(args, envs).await {
+            Ok(output) if !output.status.success() => {
+                Some(String::from_utf8_lossy(&output.stderr).trim().to_string())
+            }
+            Err(e) => Some(format!("failed to run docker compose pull: {}", e)),
+            Ok(_) => {
+                tracing::info!(app_code = %steps.app_code, "Image pulled successfully");
+                None
+            }
+        };
+
+        if let Some(detail) = failure {
+            if steps.pull_failure_is_fatal {
+                let image = steps
+                    .pull_image
+                    .map(|image| format!("image '{}'", image))
+                    .unwrap_or_else(|| format!("the image of service '{}'", steps.service_key));
+                tracing::warn!(
+                    app_code = %steps.app_code,
+                    image = ?steps.pull_image,
+                    "Image pull failed; keeping the running container"
+                );
+                return Err(make_error(
+                    "image_pull_failed",
+                    format!(
+                        "Failed to pull {}; the running container was kept and nothing was redeployed",
+                        image
+                    ),
+                    Some(detail),
+                ));
+            }
+            errors.push(make_error(
+                "pull_warning",
+                format!("Image pull had issues (continuing): {}", detail),
+                None,
+            ));
+        }
+    }
+
+    // Step 2: If force_recreate, stop and remove existing container first
+    if steps.force_recreate {
+        tracing::info!(
+            app_code = %steps.app_code,
+            "Force recreating: stopping existing container"
+        );
+        let mut stop_args = vec!["stop".to_string()];
+        stop_args.extend(target.iter().cloned());
+        let _ = compose.run(stop_args, Vec::new()).await;
+
+        let mut rm_args = vec!["rm".to_string(), "-f".to_string()];
+        rm_args.extend(target.iter().cloned());
+        let _ = compose.run(rm_args, Vec::new()).await;
+    }
+
+    // Step 3: Deploy using docker compose up
+    tracing::info!(
+        deployment_hash = %steps.deployment_hash,
+        app_code = %steps.app_code,
+        "Deploying service with docker compose"
+    );
+    let mut up_args = vec!["up".to_string(), "-d".to_string()];
+    up_args.extend(target.iter().cloned());
+    let envs = steps
+        .env_vars
+        .map(|vars| {
+            vars.iter()
+                .map(|(key, value)| (key.clone(), std::ffi::OsString::from(value)))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(compose.run(up_args, envs).await)
+}
+
+/// Mark `deploy_app` failed by `error`, raised before the running container
+/// was touched.
+#[cfg(feature = "docker")]
+fn fail_deploy_before_recreate(
+    result: &mut CommandResult,
+    data: &DeployAppCommand,
+    image: Option<&str>,
+    error: CommandError,
+    mut errors: Vec<CommandError>,
+) {
+    errors.push(error.clone());
+    result.status = "failed".into();
+    result.error = Some(error.message);
+    result.result = Some(json!({
+        "type": "deploy_app",
+        "deployment_hash": data.deployment_hash.clone(),
+        "app_code": data.app_code.clone(),
+        "status": "failed",
+        "image": image,
+        "running_container": "kept",
+        "errors": errors_value(&errors),
+    }));
+    result.errors = Some(errors);
+}
+
+/// Whether the compose service `service_key` has a `build:` section.
+#[cfg(feature = "docker")]
+fn compose_service_has_build(compose_content: &str, service_key: &str) -> bool {
+    serde_yaml::from_str::<serde_yaml::Value>(compose_content)
+        .ok()
+        .and_then(|doc| {
+            doc.get("services")?
+                .get(service_key)?
+                .get("build")
+                .map(|build| !build.is_null())
+        })
+        .unwrap_or(false)
+}
+
+/// The `image:` of the compose service `service_key`.
+#[cfg(feature = "docker")]
+fn compose_service_image(compose_content: &str, service_key: &str) -> Option<String> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(compose_content).ok()?;
+    doc.get("services")?
+        .get(service_key)?
+        .get("image")?
+        .as_str()
+        .map(str::trim)
+        .filter(|image| !image.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(feature = "docker")]
 async fn handle_deploy_app(
     agent_cmd: &AgentCommand,
     data: &DeployAppCommand,
 ) -> Result<CommandResult> {
     use crate::security::vault_client::VaultClient;
-    use tokio::process::Command;
 
     let mut result = base_result(
         agent_cmd,
@@ -7606,124 +7823,58 @@ async fn handle_deploy_app(
 
     let (compose_program, compose_base_args) = build_compose_command(compose_variant);
 
-    // Step 1: Pull the image if requested
-    if data.pull {
-        tracing::info!(
-            deployment_hash = %data.deployment_hash,
-            app_code = %data.app_code,
-            "Pulling docker image for service"
-        );
+    // Pull, stop/rm and up of the target service (`run_deploy_compose_steps`).
+    let final_compose = tokio::fs::read_to_string(&compose_file).await.ok();
+    // A service compose builds locally (`build:`) has no image to pull yet:
+    // its pull may fail and `up` builds it. A requested image never builds.
+    let builds_locally = image.is_none()
+        && final_compose
+            .as_deref()
+            .map(|content| compose_service_has_build(content, &service_key))
+            .unwrap_or(false);
+    let pull_image = image.map(str::to_string).or_else(|| {
+        final_compose
+            .as_deref()
+            .and_then(|content| compose_service_image(content, &service_key))
+    });
 
-        let docker_auth_dir: Option<tempfile::TempDir> =
-            match prepare_registry_auth_for_pull(data.registry_auth.as_ref()).await {
-                Ok(dir) => dir,
-                Err(message) => {
-                    errors.push(make_error("pull_auth_warning", message, None));
-                    None
-                }
-            };
-
-        let mut pull_cmd = Command::new(&compose_program);
-        for arg in &compose_base_args {
-            pull_cmd.arg(arg);
-        }
-        if let Some(auth_dir) = docker_auth_dir.as_ref() {
-            pull_cmd.env("DOCKER_CONFIG", auth_dir.path());
-        }
-        let pull_result = pull_cmd.arg("-f").arg(&compose_file);
-        let pull_result = pull_result
-            .arg("pull")
-            .args(compose_target_service(&service_key))
-            .current_dir(&compose_dir)
-            .output()
-            .await;
-
-        match pull_result {
-            Ok(output) if !output.status.success() => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                errors.push(make_error(
-                    "pull_warning",
-                    format!("Image pull had issues (continuing): {}", stderr.trim()),
-                    None,
-                ));
-                // Don't fail here - the image might already exist locally
-            }
-            Err(e) => {
-                errors.push(make_error(
-                    "pull_warning",
-                    format!("Failed to pull image (continuing): {}", e),
-                    None,
-                ));
-            }
-            _ => {
-                tracing::info!(app_code = %data.app_code, "Image pulled successfully");
+    let docker_auth_dir: Option<tempfile::TempDir> = if data.pull {
+        match prepare_registry_auth_for_pull(data.registry_auth.as_ref()).await {
+            Ok(dir) => dir,
+            Err(message) => {
+                errors.push(make_error("pull_auth_warning", message, None));
+                None
             }
         }
-    }
+    } else {
+        None
+    };
 
-    // Step 2: If force_recreate, stop and remove existing container first
-    if data.force_recreate {
-        tracing::info!(
-            app_code = %data.app_code,
-            "Force recreating: stopping existing container"
-        );
+    let compose = CliDeployCompose {
+        program: &compose_program,
+        base_args: &compose_base_args,
+        compose_file: &compose_file,
+        compose_dir: &compose_dir,
+    };
+    let steps = DeployComposeSteps {
+        deployment_hash: &data.deployment_hash,
+        app_code: &data.app_code,
+        service_key: &service_key,
+        pull: data.pull,
+        pull_failure_is_fatal: !builds_locally,
+        pull_image: pull_image.as_deref(),
+        docker_config: docker_auth_dir.as_ref().map(|dir| dir.path()),
+        force_recreate: data.force_recreate,
+        env_vars: data.env_vars.as_ref(),
+    };
 
-        let mut stop_cmd = Command::new(&compose_program);
-        for arg in &compose_base_args {
-            stop_cmd.arg(arg);
+    let deploy_result = match run_deploy_compose_steps(&compose, &steps, &mut errors).await {
+        Ok(output) => output,
+        Err(error) => {
+            fail_deploy_before_recreate(&mut result, data, pull_image.as_deref(), error, errors);
+            return Ok(result);
         }
-        let _ = stop_cmd
-            .arg("-f")
-            .arg(&compose_file)
-            .arg("stop")
-            .args(compose_target_service(&service_key))
-            .current_dir(&compose_dir)
-            .output()
-            .await;
-
-        let mut rm_cmd = Command::new(&compose_program);
-        for arg in &compose_base_args {
-            rm_cmd.arg(arg);
-        }
-        let _ = rm_cmd
-            .arg("-f")
-            .arg(&compose_file)
-            .arg("rm")
-            .arg("-f")
-            .args(compose_target_service(&service_key))
-            .current_dir(&compose_dir)
-            .output()
-            .await;
-    }
-
-    // Step 3: Deploy using docker compose up
-    tracing::info!(
-        deployment_hash = %data.deployment_hash,
-        app_code = %data.app_code,
-        compose_dir = %compose_dir,
-        "Deploying service with docker compose"
-    );
-
-    let mut compose_cmd = Command::new(&compose_program);
-    for arg in &compose_base_args {
-        compose_cmd.arg(arg);
-    }
-    compose_cmd
-        .arg("-f")
-        .arg(&compose_file)
-        .arg("up")
-        .arg("-d")
-        .args(compose_target_service(&service_key))
-        .current_dir(&compose_dir);
-
-    // Add environment variables if provided
-    if let Some(env_vars) = &data.env_vars {
-        for (key, value) in env_vars {
-            compose_cmd.env(key, value);
-        }
-    }
-
-    let deploy_result = compose_cmd.output().await;
+    };
 
     match deploy_result {
         Ok(output) => {
@@ -14789,5 +14940,278 @@ mod probe_endpoints_command_tests {
         let spec = json!({ "definitions": {} });
         let resolved = resolve_ref(&spec, "#/definitions/NonExistent");
         assert!(resolved.is_none());
+    }
+}
+
+#[cfg(all(test, feature = "docker"))]
+mod deploy_app_pull_guard_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::Mutex;
+
+    /// One recorded compose call: its args and the env keys it set.
+    type Call = (Vec<String>, Vec<String>);
+
+    /// Records every compose call; `pull` answers with `pull_outcome`, every
+    /// other subcommand succeeds.
+    struct FakeCompose {
+        calls: Mutex<Vec<Call>>,
+        pull_outcome: PullOutcome,
+    }
+
+    #[derive(Clone, Copy)]
+    enum PullOutcome {
+        Ok,
+        Fails,
+        CannotRun,
+    }
+
+    impl FakeCompose {
+        fn new(pull_outcome: PullOutcome) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                pull_outcome,
+            }
+        }
+
+        fn subcommands(&self) -> Vec<Vec<String>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(args, _)| args.clone())
+                .collect()
+        }
+
+        fn env_keys_of(&self, subcommand: &str) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(args, _)| args.first().map(String::as_str) == Some(subcommand))
+                .map(|(_, envs)| envs.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    fn output(code: i32, stderr: &str) -> std::process::Output {
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DeployCompose for FakeCompose {
+        async fn run(
+            &self,
+            args: Vec<String>,
+            envs: Vec<(String, std::ffi::OsString)>,
+        ) -> std::io::Result<std::process::Output> {
+            let is_pull = args.first().map(String::as_str) == Some("pull");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((args, envs.into_iter().map(|(key, _)| key).collect()));
+            if !is_pull {
+                return Ok(output(0, ""));
+            }
+            match self.pull_outcome {
+                PullOutcome::Ok => Ok(output(0, "")),
+                PullOutcome::Fails => Ok(output(
+                    1,
+                    "Error response from daemon: manifest for registry.example.com/acme/web:abc123 not found",
+                )),
+                PullOutcome::CannotRun => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "docker not found",
+                )),
+            }
+        }
+    }
+
+    const IMAGE: &str = "registry.example.com/acme/web:abc123";
+
+    fn steps<'a>(
+        env_vars: Option<&'a std::collections::HashMap<String, String>>,
+        docker_config: Option<&'a std::path::Path>,
+    ) -> DeployComposeSteps<'a> {
+        DeployComposeSteps {
+            deployment_hash: "dep-1",
+            app_code: "web",
+            service_key: "web",
+            pull: true,
+            pull_failure_is_fatal: true,
+            pull_image: Some(IMAGE),
+            docker_config,
+            // stacker's internal deploy-app always sets it.
+            force_recreate: true,
+            env_vars,
+        }
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn failed_pull_aborts_before_touching_running_container() {
+        let compose = FakeCompose::new(PullOutcome::Fails);
+        let mut errors = Vec::new();
+
+        let outcome = run_deploy_compose_steps(&compose, &steps(None, None), &mut errors).await;
+
+        let error = outcome.expect_err("a failed pull must fail the deploy");
+        assert_eq!(error.code, "image_pull_failed");
+        assert!(error.message.contains(IMAGE), "{}", error.message);
+        assert!(error.message.contains("kept"), "{}", error.message);
+        // Only the pull ran: no stop, no rm, no up.
+        assert_eq!(compose.subcommands(), vec![strings(&["pull", "web"])]);
+    }
+
+    #[tokio::test]
+    async fn pull_that_cannot_run_aborts_before_touching_running_container() {
+        let compose = FakeCompose::new(PullOutcome::CannotRun);
+        let mut errors = Vec::new();
+
+        let outcome = run_deploy_compose_steps(&compose, &steps(None, None), &mut errors).await;
+
+        assert_eq!(outcome.expect_err("must fail").code, "image_pull_failed");
+        assert_eq!(compose.subcommands(), vec![strings(&["pull", "web"])]);
+    }
+
+    #[tokio::test]
+    async fn successful_pull_keeps_pull_stop_rm_up_flow() {
+        let compose = FakeCompose::new(PullOutcome::Ok);
+        let mut errors = Vec::new();
+        let env_vars: std::collections::HashMap<String, String> =
+            [("APP_MODE".to_string(), "production".to_string())].into();
+        let auth_dir = tempfile::tempdir().unwrap();
+
+        let outcome = run_deploy_compose_steps(
+            &compose,
+            &steps(Some(&env_vars), Some(auth_dir.path())),
+            &mut errors,
+        )
+        .await;
+
+        let up = outcome.expect("pull ok must reach up").expect("up runs");
+        assert!(up.status.success());
+        assert!(errors.is_empty());
+        assert_eq!(
+            compose.subcommands(),
+            vec![
+                strings(&["pull", "web"]),
+                strings(&["stop", "web"]),
+                strings(&["rm", "-f", "web"]),
+                strings(&["up", "-d", "web"]),
+            ]
+        );
+        assert_eq!(compose.env_keys_of("pull"), strings(&["DOCKER_CONFIG"]));
+        assert_eq!(compose.env_keys_of("up"), strings(&["APP_MODE"]));
+    }
+
+    #[tokio::test]
+    async fn no_pull_requested_skips_pull() {
+        let compose = FakeCompose::new(PullOutcome::Fails);
+        let mut errors = Vec::new();
+        let mut steps = steps(None, None);
+        steps.pull = false;
+
+        let outcome = run_deploy_compose_steps(&compose, &steps, &mut errors).await;
+
+        assert!(outcome.is_ok());
+        assert_eq!(
+            compose.subcommands(),
+            vec![
+                strings(&["stop", "web"]),
+                strings(&["rm", "-f", "web"]),
+                strings(&["up", "-d", "web"]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_pull_of_locally_built_service_still_builds_with_up() {
+        // `build:` service, no requested image: compose exits 1 on pull
+        // (nothing in a registry yet) and `up` builds it.
+        let compose = FakeCompose::new(PullOutcome::Fails);
+        let mut errors = Vec::new();
+        let mut steps = steps(None, None);
+        steps.pull_failure_is_fatal = false;
+
+        let outcome = run_deploy_compose_steps(&compose, &steps, &mut errors).await;
+
+        assert!(outcome.is_ok());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "pull_warning");
+        assert_eq!(compose.subcommands().len(), 4);
+    }
+
+    #[test]
+    fn pull_failure_marks_deploy_app_failed_and_running_kept() {
+        let data = DeployAppCommand {
+            deployment_hash: "dep-1".into(),
+            app_code: "web".into(),
+            compose_content: None,
+            image: Some(IMAGE.into()),
+            env_vars: None,
+            pull: true,
+            force_recreate: true,
+            force_config_overwrite: false,
+            config_files: None,
+            runtime: None,
+            registry_auth: Some(RegistryAuthCommand {
+                registry: "registry.example.com".into(),
+                username: "acme".into(),
+                password: "supersecret".into(),
+            }),
+        };
+        let mut result = CommandResult {
+            status: "running".into(),
+            ..CommandResult::default()
+        };
+        let error = make_error(
+            "image_pull_failed",
+            format!("Image {IMAGE} could not be pulled"),
+            Some("manifest unknown".into()),
+        );
+        let warning = make_error("pull_auth_warning", "docker login failed", None);
+
+        fail_deploy_before_recreate(&mut result, &data, Some(IMAGE), error, vec![warning]);
+
+        assert_eq!(result.status, "failed");
+        assert!(result.error.as_deref().unwrap().contains(IMAGE));
+        let codes: Vec<_> = result
+            .errors
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|error| error.code.as_str())
+            .collect();
+        assert_eq!(codes, vec!["pull_auth_warning", "image_pull_failed"]);
+        let body = result.result.as_ref().unwrap();
+        assert_eq!(body["type"], "deploy_app");
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["image"], IMAGE);
+        assert_eq!(body["running_container"], "kept");
+        let rendered = serde_json::to_string(&result).unwrap();
+        assert!(!rendered.contains("supersecret"));
+    }
+
+    #[test]
+    fn compose_service_build_and_image_are_read_per_service() {
+        let compose = "services:\n  web:\n    image: registry.example.com/acme/web:abc123\n  worker:\n    build: .\n    image: local/worker\n  db:\n    image: postgres:16\n    build: null\n";
+        assert!(!compose_service_has_build(compose, "web"));
+        assert!(compose_service_has_build(compose, "worker"));
+        assert!(!compose_service_has_build(compose, "db"));
+        assert!(!compose_service_has_build(compose, "missing"));
+        assert!(!compose_service_has_build("not: [yaml", "web"));
+        assert_eq!(
+            compose_service_image(compose, "web").as_deref(),
+            Some(IMAGE)
+        );
+        assert_eq!(compose_service_image(compose, "missing"), None);
     }
 }
