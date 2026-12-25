@@ -18,7 +18,10 @@
 //!   `.releases/<app>/<sha>.env` next to it (0600), which compose gets as
 //!   `--env-file` for `${VAR}` interpolation and, through a generated
 //!   override, as `env_file:` of every service built from the repository;
-//!   values are quoted so compose reads them back byte for byte.
+//!   values are quoted so compose reads them back byte for byte;
+//! - every service built from the repository is tagged per release
+//!   (`<project>-<service>:<sha>`), so a rollback starts the previous image,
+//!   not the one the failed release just built.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -494,6 +497,13 @@ pub trait Compose: Send + Sync {
         self.up(dir, invocation.first_file(), &invocation.project)
             .await
     }
+
+    /// `docker image rm <images>`: the images of a pruned release. Best
+    /// effort (an image still in use stays). The default does nothing.
+    async fn remove_images(&self, images: &[String]) -> Result<(), String> {
+        let _ = images;
+        Ok(())
+    }
 }
 
 /// The env file of release `sha`: next to its workspace, outside the build
@@ -563,7 +573,12 @@ fn built_services(config_json: &str) -> Result<Vec<String>, String> {
 /// `env_file:`, so the container sees every release variable even when the
 /// compose file does not reference it. JSON is YAML, and serde quotes the
 /// names and the path.
+#[cfg(test)]
 fn release_override(services: &[String], env_file: &Path) -> String {
+    override_body(&release_override_value(services, env_file))
+}
+
+fn release_override_value(services: &[String], env_file: &Path) -> serde_json::Value {
     let services: serde_json::Map<String, serde_json::Value> = services
         .iter()
         .map(|name| {
@@ -573,10 +588,39 @@ fn release_override(services: &[String], env_file: &Path) -> String {
             )
         })
         .collect();
-    let mut body = serde_json::to_string_pretty(&serde_json::json!({ "services": services }))
-        .unwrap_or_else(|_| "{}".to_string());
+    serde_json::json!({ "services": services })
+}
+
+fn override_body(value: &serde_json::Value) -> String {
+    let mut body = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
     body.push('\n');
     body
+}
+
+/// The image of built `service` in release `sha`. Compose would name it
+/// `<project>-<service>` for every release, so a new build overwrote the
+/// image a rollback needs; a tag per release keeps it.
+fn release_image(project: &str, service: &str, sha: &str) -> String {
+    format!("{project}-{}:{sha}", service.to_ascii_lowercase())
+}
+
+/// The release images named in an override file (empty when unreadable).
+fn images_in_override(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut images: Vec<String> = value
+        .get("services")
+        .and_then(|services| services.as_object())
+        .map(|services| {
+            services
+                .values()
+                .filter_map(|service| service.get("image")?.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    images.sort();
+    images
 }
 
 /// The `.env` compose itself reads from the project directory (the compose
@@ -640,16 +684,16 @@ async fn prepare(
     };
     let config = compose.config_with(workspace, &invocation).await?;
     let services = built_services(&config)?;
+    let mut value = release_override_value(&services, env_file);
+    for service in &services {
+        value["services"][service.as_str()]["image"] =
+            serde_json::Value::String(release_image(project, service, sha));
+    }
     let overlay = override_path(dir, sha);
     let name = format!("{sha}.override.yml");
-    write_inside(
-        dir,
-        &name,
-        release_override(&services, env_file).as_bytes(),
-        0o600,
-    )
-    .await
-    .map_err(|error| error.message)?;
+    write_inside(dir, &name, override_body(&value).as_bytes(), 0o600)
+        .await
+        .map_err(|error| error.message)?;
     invocation
         .files
         .push(overlay.to_string_lossy().into_owned());
@@ -904,6 +948,14 @@ pub async fn run(
             if name == sha && meta.is_dir() {
                 let _ = tokio::fs::remove_dir_all(entry.path()).await;
             } else if name != sha && meta.is_file() {
+                if name.ends_with(".override.yml") {
+                    if let Ok(body) = tokio::fs::read_to_string(entry.path()).await {
+                        let images = images_in_override(&body);
+                        if !images.is_empty() {
+                            let _ = compose.remove_images(&images).await;
+                        }
+                    }
+                }
                 let _ = tokio::fs::remove_file(entry.path()).await;
             }
         }
@@ -1018,10 +1070,16 @@ impl CliCompose<'_> {
     /// plus [`COMPOSE_ENV_ALLOWLIST`]; Ok carries stdout. Release values come
     /// from the `--env-file` arguments, never from this environment.
     async fn run(&self, dir: &Path, args: &[String], timeout_secs: u64) -> Result<String, String> {
+        let mut full = vec!["compose".to_string()];
+        full.extend_from_slice(args);
+        self.exec(dir, &full, timeout_secs).await
+    }
+
+    /// Run `<program> <args>` in `dir` with the same environment rules.
+    async fn exec(&self, dir: &Path, args: &[String], timeout_secs: u64) -> Result<String, String> {
         let mut command = tokio::process::Command::new(self.program);
         command
             .current_dir(dir)
-            .arg("compose")
             .args(args)
             .env_clear()
             .envs(child_env(
@@ -1036,13 +1094,8 @@ impl CliCompose<'_> {
             command.output(),
         )
         .await
-        .map_err(|_| {
-            format!(
-                "docker compose {} timed out after {timeout_secs}s",
-                args.join(" ")
-            )
-        })?
-        .map_err(|error| format!("docker compose could not start: {error}"))?;
+        .map_err(|_| format!("docker {} timed out after {timeout_secs}s", args.join(" ")))?
+        .map_err(|error| format!("docker could not start: {error}"))?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
@@ -1093,6 +1146,14 @@ impl Compose for CliCompose<'_> {
         );
         self.run(dir, &args, 300).await.map(|_| ())
     }
+
+    async fn remove_images(&self, images: &[String]) -> Result<(), String> {
+        let mut args = vec!["image".to_string(), "rm".to_string()];
+        args.extend_from_slice(images);
+        self.exec(&std::env::temp_dir(), &args, 120)
+            .await
+            .map(|_| ())
+    }
 }
 
 fn plain_invocation(file: &str, project: &str) -> Invocation {
@@ -1131,6 +1192,10 @@ impl Compose for DockerCompose {
 
     async fn up_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
         Self::cli().up_with(dir, invocation).await
+    }
+
+    async fn remove_images(&self, images: &[String]) -> Result<(), String> {
+        Self::cli().remove_images(images).await
     }
 }
 
@@ -2451,5 +2516,240 @@ mod tests {
             let text = String::from_utf8_lossy(&out.stdout);
             assert!(!text.contains("sk_live_value"), "{args:?}: {text}");
         }
+    }
+
+    // --- rollback: the previous image, not the one just built -------------
+
+    /// A Compose that models images the way compose names them: a built
+    /// service's image is its `image:` (from an override), else
+    /// `<project>-<service>`; a build overwrites that name, `up` runs
+    /// whatever the name points at (building it when missing). An image
+    /// built from `unhealthy_commit` never becomes healthy.
+    #[derive(Default)]
+    struct ImageCompose {
+        images: std::sync::Mutex<HashMap<String, String>>,
+        running: std::sync::Mutex<Option<String>>,
+        unhealthy_commit: Option<String>,
+    }
+
+    fn image_name(invocation: &Invocation) -> String {
+        invocation
+            .files
+            .iter()
+            .skip(1)
+            .rev()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .filter_map(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+            .find_map(|value| {
+                value["services"]["app"]["image"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("{}-app", invocation.project))
+    }
+
+    #[async_trait::async_trait]
+    impl Compose for ImageCompose {
+        async fn build(&self, _dir: &Path, _file: &str, _project: &str) -> Result<(), String> {
+            Err("build without the release invocation".into())
+        }
+        async fn up(&self, _dir: &Path, _file: &str, _project: &str) -> Result<(), String> {
+            Err("up without the release invocation".into())
+        }
+        async fn config_with(&self, _dir: &Path, _inv: &Invocation) -> Result<String, String> {
+            Ok(r#"{"services":{"app":{"build":{}}}}"#.into())
+        }
+        async fn build_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+            let id = format!("image-of-{}", commit_of(dir));
+            self.images
+                .lock()
+                .unwrap()
+                .insert(image_name(invocation), id);
+            Ok(())
+        }
+        async fn up_with(&self, dir: &Path, invocation: &Invocation) -> Result<(), String> {
+            let id = self
+                .images
+                .lock()
+                .unwrap()
+                .entry(image_name(invocation))
+                .or_insert_with(|| format!("image-of-{}", commit_of(dir)))
+                .clone();
+            *self.running.lock().unwrap() = Some(id.clone());
+            match &self.unhealthy_commit {
+                Some(bad) if id == format!("image-of-{bad}") => Err("unhealthy".into()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// After a failed `up`, the rollback runs the image of the previous
+    /// release - not the image the failed release just built under the same
+    /// name.
+    #[tokio::test]
+    async fn a_rollback_starts_the_previous_image() {
+        let (url, first, second) = source_repo();
+        let base = temp("base-rb-image");
+        let compose = ImageCompose {
+            unhealthy_commit: Some(second.clone()),
+            ..Default::default()
+        };
+        run(&release_request(&url, &first), &base, &compose, TEST_GIT)
+            .await
+            .unwrap();
+        assert_eq!(
+            compose.running.lock().unwrap().clone(),
+            Some(format!("image-of-{first}"))
+        );
+        let error = run(&release_request(&url, &second), &base, &compose, TEST_GIT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "start_failed", "{error:?}");
+        assert_eq!(
+            compose.running.lock().unwrap().clone(),
+            Some(format!("image-of-{first}")),
+            "the rollback runs the previous image"
+        );
+    }
+
+    /// Each built service gets a per-release image name; image-only services
+    /// keep theirs.
+    #[tokio::test]
+    async fn built_images_are_tagged_per_release() {
+        let (url, first, _) = source_repo();
+        let base = temp("base-tags");
+        run(
+            &release_request(&url, &first),
+            &base,
+            &InvocationCompose::default(),
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let body =
+            std::fs::read_to_string(override_path(&releases_dir(&base, "shop"), &first)).unwrap();
+        assert_eq!(images_in_override(&body), vec![format!("shop-app:{first}")]);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(value["services"].get("db").is_none(), "{value}");
+        assert_eq!(release_image("shop", "Web", "abc"), "shop-web:abc");
+    }
+
+    /// A Compose that records which images it was asked to remove.
+    #[derive(Default)]
+    struct PruneCompose {
+        removed: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Compose for PruneCompose {
+        async fn build(&self, _dir: &Path, _file: &str, _project: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn up(&self, _dir: &Path, _file: &str, _project: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn config_with(&self, _dir: &Path, _inv: &Invocation) -> Result<String, String> {
+            Ok(r#"{"services":{"app":{"build":{}},"db":{"image":"postgres"}}}"#.into())
+        }
+        async fn remove_images(&self, images: &[String]) -> Result<(), String> {
+            self.removed.lock().unwrap().extend_from_slice(images);
+            Ok(())
+        }
+    }
+
+    /// Pruning an old release removes its tagged images too, and only its.
+    #[tokio::test]
+    async fn pruning_removes_the_images_of_old_releases() {
+        let src = temp("src-prune-img");
+        git(&src, &["init", "-q"]);
+        git(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let mut shas = Vec::new();
+        for v in ["v1", "v2", "v3"] {
+            std::fs::write(src.join("app.js"), v).unwrap();
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-qm", v]);
+            shas.push(git(&src, &["rev-parse", "HEAD"]));
+        }
+        let url = format!("file://{}", src.display());
+        let base = temp("base-prune-img");
+        let compose = PruneCompose::default();
+        for sha in &shas {
+            run(&release_request(&url, sha), &base, &compose, TEST_GIT)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            compose.removed.lock().unwrap().clone(),
+            vec![format!("shop-app:{}", shas[0])]
+        );
+    }
+
+    fn real_rollback_request(url: &str, commit: &str, app: &str) -> Request {
+        Request {
+            app_code: app.into(),
+            repo_url: url.into(),
+            commit: commit.into(),
+            git_token: "ghs_secret_token_value".into(),
+            files: vec![
+                ReleaseFile {
+                    path: ".stacker/Dockerfile".into(),
+                    content: "FROM busybox:1.36\nWORKDIR /app\nCOPY . /app\nCMD [\"sleep\", \"600\"]\n"
+                        .into(),
+                },
+                // Healthy only for the first commit (`app.js` is "v1").
+                ReleaseFile {
+                    path: ".stacker/docker-compose.yml".into(),
+                    content: "services:\n  app:\n    build:\n      context: ..\n      dockerfile: .stacker/Dockerfile\n    healthcheck:\n      test: [\"CMD\", \"grep\", \"-q\", \"v1\", \"/app/app.js\"]\n      interval: 1s\n      timeout: 1s\n      retries: 2\n      start_period: 0s\n".into(),
+                },
+            ],
+            env_vars: HashMap::new(),
+            compose_file: ".stacker/docker-compose.yml".into(),
+        }
+    }
+
+    fn docker_text(args: &[&str]) -> String {
+        let out = docker(args);
+        assert!(out.status.success(), "docker {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Real Docker: a release whose container never becomes healthy is
+    /// rolled back, and the container then runs the previous release's
+    /// image (by id).
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon and the busybox:1.36 image"]
+    async fn real_rollback_runs_the_previous_image() {
+        let (url, first, second) = source_repo();
+        let app = format!("brtest{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let _cleanup = DockerProject(app.clone());
+        let base = temp("base-real-rb");
+        run(
+            &real_rollback_request(&url, &first, &app),
+            &base,
+            &DockerCompose,
+            TEST_GIT,
+        )
+        .await
+        .unwrap();
+        let container = format!("{app}-app-1");
+        let first_image = docker_text(&["inspect", "--format", "{{.Image}}", &container]);
+        let error = run(
+            &real_rollback_request(&url, &second, &app),
+            &base,
+            &DockerCompose,
+            TEST_GIT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "start_failed", "{error:?}");
+        assert_eq!(
+            docker_text(&["inspect", "--format", "{{.Image}}", &container]),
+            first_image,
+            "the rolled-back container runs the previous image"
+        );
+        assert_eq!(
+            docker_text(&["exec", &container, "cat", "/app/app.js"]),
+            "v1"
+        );
     }
 }
