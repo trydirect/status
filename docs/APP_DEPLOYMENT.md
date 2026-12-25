@@ -162,3 +162,55 @@ Status Panel keeps the five most recent backups per managed file and skips backu
 creation when the incoming content is identical. Backups preserve the original file
 permissions where the operating system allows it, which is important for `.env`
 and other secret-bearing files.
+
+## `build_release`: build and run a commit of a git repository
+
+Builds one commit of a git repository on the server, with build files
+supplied in the command (for example a Dockerfile and a compose file that
+are not in the repository), and runs it with Docker Compose.
+
+**Parameters**
+
+| Field | Meaning |
+|---|---|
+| `deployment_hash`, `app_code` | the deployment and app (taken from the command envelope when absent) |
+| `repo_url` | `https://<host>/<path>`; no credentials in the URL, no other scheme |
+| `commit` | full 40-character lowercase commit SHA |
+| `git_token` | short-lived HTTPS token with read access to the repository. Secret |
+| `files` | `[{path, content}]`, paths relative to the repository root |
+| `env_vars` | variables written to the workspace `.env` (mode 0600). Secret |
+| `compose_file` | compose file of the release, relative (default `docker-compose.yml`) |
+
+**What it does**
+
+1. Validates the whole request before anything runs.
+2. Fetches exactly `commit` into `<project dir>/.releases/<app_code>/<commit>`
+   and checks that `HEAD` equals it.
+3. Writes the build files and `.env` inside that workspace.
+4. `docker compose build`, then `docker compose up -d --wait` under the
+   project name `<app_code>`.
+5. On success the workspace becomes `current`; the previous one is kept for
+   one rollback, older ones are removed.
+
+**Keeping the running version safe**
+
+- A failed fetch or build leaves the running version untouched.
+- A release that does not become healthy is rolled back: the previous
+  workspace is started again and the result says `rolled back to <commit>`.
+
+**Security**
+
+- The token is passed to git through the environment of the git process and
+  a per-command credential helper that answers only the repository's host.
+  It is never written to disk, `.git/config`, a URL, logs or the result.
+- git may use `https` only (also for submodules).
+- Build files cannot leave the workspace: absolute paths, `..`, anything
+  under `.git`, and directories that are symlinks in the repository are
+  refused (`path_outside_workspace`); a symlink at a destination is replaced,
+  not followed.
+- `env_vars` values must be single-line.
+
+**Error codes**: `invalid_payload`, `path_outside_workspace`,
+`commit_not_found`, `clone_failed`, `write_failed`, `build_failed`,
+`start_failed` (rolled back when a previous version exists),
+`rollback_failed`.

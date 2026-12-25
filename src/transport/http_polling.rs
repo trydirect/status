@@ -678,7 +678,7 @@ mod tests {
         let error = None;
         let errors: Option<Vec<CommandError>> = None;
         let completed_at = "2023-11-15T10:00:00Z";
-        let executed_by = Some("compose_agent");
+        let executed_by = "compose_agent";
 
         let mut payload = serde_json::Map::new();
         payload.insert(
@@ -699,7 +699,7 @@ mod tests {
         );
         payload.insert(
             "executed_by".to_string(),
-            serde_json::Value::String(executed_by.unwrap().to_string()),
+            serde_json::Value::String(executed_by.to_string()),
         );
         if let Some(value) = result.clone() {
             payload.insert("result".to_string(), value);
@@ -739,7 +739,7 @@ mod tests {
             &error,
             &errors,
             completed_at,
-            executed_by,
+            Some(executed_by),
         )
         .await
         .expect("report_result should succeed");
@@ -841,7 +841,7 @@ mod tests {
         let error = None;
         let errors: Option<Vec<CommandError>> = None;
         let completed_at = "2023-11-15T10:00:00Z";
-        let executed_by = Some("compose_agent");
+        let executed_by = "compose_agent";
 
         let mut payload = serde_json::Map::new();
         payload.insert(
@@ -862,7 +862,7 @@ mod tests {
         );
         payload.insert(
             "executed_by".into(),
-            serde_json::Value::String(executed_by.unwrap().to_string()),
+            serde_json::Value::String(executed_by.to_string()),
         );
         payload.insert("error".into(), serde_json::Value::Null);
 
@@ -896,7 +896,7 @@ mod tests {
             &error,
             &errors,
             completed_at,
-            executed_by,
+            Some(executed_by),
         )
         .await
         .expect("report_result_with_retry should succeed");
@@ -952,6 +952,24 @@ mod tests {
 
         assert!(result.command.is_none());
         mock.assert();
+    }
+
+    #[test]
+    fn a_build_release_payload_is_logged_without_its_secrets() {
+        let payload = serde_json::json!({
+            "type": "build_release",
+            "params": {
+                "repo_url": "https://github.com/acme/shop",
+                "git_token": "ghs_secret_token_value",
+                "files": [{"path": "Dockerfile", "content": "FROM node:22 # inline secret"}],
+                "env_vars": {"STRIPE_KEY": "sk_live_value"}
+            }
+        });
+        let shown = redact_sensitive_values(&payload).to_string();
+        for secret in ["ghs_secret_token_value", "inline secret", "sk_live_value"] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+        assert!(shown.contains("https://github.com/acme/shop"), "{shown}");
     }
 
     #[test]

@@ -144,12 +144,13 @@ impl TokenProvider {
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
 
-    /// Serializes tests that mutate AGENT_TOKEN env var.
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+    /// Serializes tests that mutate AGENT_TOKEN env var. An async mutex so a
+    /// guard can be held across the awaits of a `#[tokio::test]`.
+    async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(tokio::sync::Mutex::default).lock().await
     }
 
     #[tokio::test]
@@ -167,7 +168,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_without_vault_reads_env() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock().await;
         let _env = EnvGuard::set("AGENT_TOKEN", "env_refreshed_tp");
         let tp = TokenProvider::new("stale".into(), None, "hash".into());
 
@@ -178,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_respects_cooldown() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock().await;
         let _env = EnvGuard::set("AGENT_TOKEN", "fresh_tp");
         let tp = TokenProvider::new("stale".into(), None, "hash".into());
 
@@ -194,7 +195,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_noop_when_env_same() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock().await;
         let _env = EnvGuard::set("AGENT_TOKEN", "same");
         let tp = TokenProvider::new("same".into(), None, "hash".into());
 
@@ -219,7 +220,7 @@ mod tests {
         use crate::security::vault_client::VaultClient;
         use mockito::Server;
 
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock().await;
 
         let mut server = Server::new_async().await;
 
@@ -269,7 +270,7 @@ mod tests {
         use crate::security::vault_client::VaultClient;
         use mockito::Server;
 
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock().await;
 
         let mut server = Server::new_async().await;
 

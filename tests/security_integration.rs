@@ -12,7 +12,7 @@ use sha2::Sha256;
 use status_panel::agent::config::{Config, ReqData};
 use status_panel::comms::local_api::{create_router, AppState};
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -20,12 +20,9 @@ use tokio::time::{sleep, timeout, Duration};
 use tower::ServiceExt; // for Router::oneshot
 use uuid::Uuid;
 
-static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-    match TEST_LOCK.get_or_init(|| Mutex::new(())).lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    }
+static TEST_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+async fn lock_tests() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.get_or_init(AsyncMutex::default).lock().await
 }
 
 struct EnvGuard {
@@ -238,7 +235,7 @@ async fn wait_for_request_count(
 
 #[tokio::test]
 async fn execute_requires_signature_and_scope() {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let (app, _env) = router_with_env("agent-1", "secret-token", "commands:execute");
 
     // Missing signature
@@ -280,7 +277,7 @@ async fn execute_requires_signature_and_scope() {
 
 #[tokio::test]
 async fn replay_detection_returns_409() {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let (app, _env) = router_with_env("agent-1", "secret-token", "commands:execute");
     let rid = Uuid::new_v4().to_string();
     let path = "/api/v1/commands/execute";
@@ -305,7 +302,7 @@ async fn replay_detection_returns_409() {
 
 #[tokio::test]
 async fn rate_limit_returns_429() {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     // Set very low rate limit BEFORE creating router
     std::env::set_var("RATE_LIMIT_PER_MIN", "1");
     std::env::set_var("AGENT_ID", "agent-1");
@@ -340,7 +337,7 @@ async fn rate_limit_returns_429() {
 
 #[tokio::test]
 async fn scope_denied_returns_403() {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     // Do not include commands:execute
     let (app, _env) = router_with_env("agent-1", "secret-token", "commands:report");
     let (status, body) = post_with_sig(
@@ -359,7 +356,7 @@ async fn scope_denied_returns_403() {
 
 #[tokio::test]
 async fn wait_can_require_signature() {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let _env = EnvGuard::new(&["WAIT_REQUIRE_SIGNATURE"]);
     // Enable signing for GET /wait
     std::env::set_var("WAIT_REQUIRE_SIGNATURE", "true");
@@ -405,7 +402,7 @@ async fn wait_can_require_signature() {
 
 #[tokio::test]
 async fn given_signed_local_wait_request_when_queue_is_empty_then_local_wait_returns_no_content() {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let _env = EnvGuard::new(&["WAIT_REQUIRE_SIGNATURE"]);
     std::env::set_var("WAIT_REQUIRE_SIGNATURE", "true");
     let (app, _router_env) = router_with_env("agent-1", "secret-token", "commands:wait");
@@ -435,7 +432,7 @@ async fn given_signed_local_wait_request_when_queue_is_empty_then_local_wait_ret
 #[tokio::test]
 async fn given_pipe_command_enqueued_when_agent_waits_and_reports_result_then_transport_path_delivers_and_records_execution(
 ) {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let _env = EnvGuard::new(&["WAIT_REQUIRE_SIGNATURE"]);
     std::env::set_var("WAIT_REQUIRE_SIGNATURE", "true");
     let (app, _router_env) = router_with_env(
@@ -551,7 +548,7 @@ async fn given_pipe_command_enqueued_when_agent_waits_and_reports_result_then_tr
 #[tokio::test]
 async fn given_registered_webhook_pipe_when_signed_webhook_arrives_then_payload_is_forwarded_to_target(
 ) {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let mut server = Server::new_async().await;
     let target = server
         .mock("POST", "/pipe-target")
@@ -613,7 +610,7 @@ async fn given_registered_webhook_pipe_when_signed_webhook_arrives_then_payload_
 #[tokio::test]
 async fn given_signed_webhook_request_without_execute_scope_when_pipe_ingest_is_called_then_it_is_rejected(
 ) {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let (app, _env) = router_with_env("agent-1", "secret-token", "commands:report");
 
     let (status, body) = post_with_sig(
@@ -634,7 +631,7 @@ async fn given_signed_webhook_request_without_execute_scope_when_pipe_ingest_is_
 #[tokio::test]
 async fn given_signed_webhook_request_with_invalid_json_when_pipe_ingest_is_called_then_it_returns_bad_request(
 ) {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let (app, _env) = router_with_env("agent-1", "secret-token", "commands:execute");
 
     let (status, body) = post_raw_with_sig(
@@ -658,7 +655,7 @@ async fn given_signed_webhook_request_with_invalid_json_when_pipe_ingest_is_call
 
 #[tokio::test]
 async fn given_replayed_signed_webhook_request_when_pipe_ingest_is_called_then_replay_is_blocked() {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let (app, _env) = router_with_env("agent-1", "secret-token", "commands:execute");
     let request_id = Uuid::new_v4().to_string();
 
@@ -693,7 +690,7 @@ async fn given_replayed_signed_webhook_request_when_pipe_ingest_is_called_then_r
 #[tokio::test]
 async fn given_reactivated_manual_pipe_when_it_is_triggered_then_only_the_latest_target_receives_payload(
 ) {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let (target_url, requests, target_handle) =
         spawn_target_capture_server(StatusCode::OK, json!({"accepted": true})).await;
     let (app, _env) = router_with_env("agent-1", "secret-token", "commands:execute");
@@ -793,7 +790,7 @@ async fn given_reactivated_manual_pipe_when_it_is_triggered_then_only_the_latest
 #[tokio::test]
 async fn given_poll_pipe_when_source_worker_fetches_payload_then_target_receives_it_and_deactivation_stops_future_deliveries(
 ) {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let _env = EnvGuard::new(&["PIPE_POLL_INTERVAL_SECS"]);
     std::env::set_var("PIPE_POLL_INTERVAL_SECS", "1");
     let (source_url, source_handle) =
@@ -874,7 +871,7 @@ async fn given_poll_pipe_when_source_worker_fetches_payload_then_target_receives
 #[tokio::test]
 async fn given_registered_manual_pipe_when_target_returns_server_error_then_failed_delivery_shape_and_lifecycle_are_reported(
 ) {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let (target_url, requests, target_handle) = spawn_target_capture_server(
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({"error": "downstream unavailable"}),
@@ -962,7 +959,7 @@ async fn given_registered_manual_pipe_when_target_returns_server_error_then_fail
 #[tokio::test]
 async fn given_registered_manual_pipe_when_it_is_triggered_and_deactivated_then_follow_up_trigger_fails_cleanly(
 ) {
-    let _g = lock_tests();
+    let _g = lock_tests().await;
     let mut server = Server::new_async().await;
     let target = server
         .mock("POST", "/pipe-target")

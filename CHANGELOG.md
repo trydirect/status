@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+### Added
+- `build_release` agent command: builds one commit of a git repository with build files supplied in the command and runs it with Docker Compose, keeping the previous version running until the new one is healthy and rolling back to it otherwise (docs/APP_DEPLOYMENT.md). The git token stays in the git process environment only (per-command credential helper, https only, own host only) and never reaches disk, logs or the result; build files cannot leave the release workspace (no absolute paths, `..`, `.git`, or repository symlinks).
+- The status panel ships a `config_contract` (`config_contract.json`): the env keys of both compose services (`web`, `agent`) carry Stacker field policies (`fixed` / `editable` / `provided` / `generated`), so bake can sanitize the panel's `.env` by contract instead of a hardcoded key list. Identity and credentials (`AGENT_*`, `DEPLOYMENT_HASH`, `STACKER_SERVER_ID`, `VAULT_TOKEN`, `NPM_PASSWORD`, the Vault mTLS PEMs, `STATUS_PANEL_PASSWORD` (generated), and the webhook URLs) are `provided`/`generated`; host-specific paths (`COMPOSE_PROJECT_DIR`, `PIPE_RUNTIME_STATE_PATH`, `STATUS_PANEL_NPM_CREDENTIAL_PATH`) are `provided`. The image carries the contract as the `my.stacker.config_contract` OCI label and bundles the file at `/etc/status-panel/config_contract.json`.
+- `provided` env keys treat a blank value as unset (`utils::env`, applied at startup and at the sensitive read sites): bake blanks `provided` values, and a blank `VAULT_TOKEN`/`COMPOSE_PROJECT_DIR`/`NPM_PASSWORD` must behave exactly like an absent one.
+
+### Changed
+- Building `Dockerfile.prod` now requires the `CONFIG_CONTRACT` build-arg (`--build-arg CONFIG_CONTRACT="$(jq -c . config_contract.json)"`) and fails without it — **every build pipeline must pass it, including the external ARM build** (see `development.md`); the CI Docker job and the documented buildx command already do.
+- Vault mTLS: blank inline `VAULT_CLIENT_CERT`/`VAULT_CLIENT_KEY`/`VAULT_CACERT` values no longer shadow the file-based `_PATH` credentials.
+
 ## 0.2.3 — 2026-12-09
 ### Added
 - Native `backup` agent command (WS-1): the Stacker queue carries a typed dump/restore plan (`DumpPlan`/`RestorePlan`, backup-core wire format) and the agent runs `plan.argv` as a child process (no host shell) while streaming the archive to a pluggable backup-storage backend over its native HTTP client — multipart upload, OAuth2 client-credentials, `$ENV` resolution allowlisted to `AGENT_ID`, `BACKUP_*` and the plan's own `Auth` `*_env` names (FEATURES.md). `dump` requires `run_id`; `restore` temporarily accepts it missing (tracked in BUGS.md).

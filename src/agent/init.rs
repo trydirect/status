@@ -18,7 +18,10 @@ const DEFAULT_CONFIG: &str = r#"{
 "#;
 
 /// Default .env content with documented variables.
-const DEFAULT_ENV: &str = r#"# Status Panel Agent – Environment Configuration
+/// The template `status init` writes when no `.env` exists. Public so the
+/// config-contract tests can prove every key it carries is declared in
+/// `config_contract.json` (tests/config_contract.rs).
+pub const DEFAULT_ENV: &str = r#"# Status Panel Agent – Environment Configuration
 # Docs: https://github.com/trydirect/status
 
 # ── Agent Identity (set after running `status register`) ─────────────

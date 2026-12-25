@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod build_release;
 pub mod deploy;
 pub mod docker_executor;
 pub mod docker_ops;
