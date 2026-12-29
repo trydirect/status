@@ -217,6 +217,11 @@ struct RawBackupCommand {
     action: BackupAction,
     run_id: Option<i32>,
     plan: Value,
+    /// Per-run bearer token minted by Stacker (decision B4,
+    /// `config/PLAN-backups.md`). Resolves the plan's `Bearer` `token_env` for
+    /// this run only; never written to disk or logged.
+    #[serde(default)]
+    backup_token: Option<String>,
     /// Optional execution deadline in seconds. Fallbacks (in order): the
     /// `COMMAND_TIMEOUT_SECS` env, then [`DEFAULT_BACKUP_TIMEOUT_SECS`].
     #[serde(default)]
@@ -225,14 +230,32 @@ struct RawBackupCommand {
 
 /// Parsed `backup` command: `{ action, run_id, plan }` per the contract's
 /// `BackupCommand` envelope.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(try_from = "RawBackupCommand")]
 pub struct BackupCommand {
     pub action: BackupAction,
     pub run_id: Option<i32>,
     pub plan: BackupPlan,
+    /// Per-run storage token (B4). A secret: masked in `Debug`.
+    pub backup_token: Option<String>,
     pub timeout: Option<u64>,
     pub deployment_hash: String,
+}
+
+impl std::fmt::Debug for BackupCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupCommand")
+            .field("action", &self.action)
+            .field("run_id", &self.run_id)
+            .field("plan", &self.plan)
+            .field(
+                "backup_token",
+                &self.backup_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("timeout", &self.timeout)
+            .field("deployment_hash", &self.deployment_hash)
+            .finish()
+    }
 }
 
 impl TryFrom<RawBackupCommand> for BackupCommand {
@@ -267,6 +290,10 @@ impl TryFrom<RawBackupCommand> for BackupCommand {
             action: raw.action,
             run_id: raw.run_id,
             plan,
+            backup_token: raw
+                .backup_token
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty()),
             timeout: raw.timeout,
             deployment_hash: String::new(),
         })
@@ -478,15 +505,27 @@ fn scan_env_refs(value: &str, auth: &Auth) -> Result<()> {
 }
 
 /// Resolves `$VAR` references in header/field values from the agent's
-/// environment (or an injected map in tests).
-#[derive(Debug, Clone)]
+/// environment, or from per-run values (the B4 `backup_token`; injected maps
+/// in tests).
+#[derive(Clone)]
 pub struct PlanEnv {
     /// Agent-generated archive filename for this run (`$BACKUP_FILENAME`).
     filename: String,
     /// Env names declared by the plan's own `Auth` block.
     auth: Auth,
-    /// Test-only value overrides; empty when reading the process environment.
+    /// Per-run values that win over the process environment: the B4 token
+    /// under the plan's `Bearer` `token_env` (and injected maps in tests).
     overrides: std::collections::HashMap<String, String>,
+}
+
+impl std::fmt::Debug for PlanEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanEnv")
+            .field("filename", &self.filename)
+            .field("auth", &self.auth)
+            .field("overrides", &self.overrides.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl PlanEnv {
@@ -495,6 +534,21 @@ impl PlanEnv {
             filename,
             auth,
             overrides: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The environment for one run: a per-run `backup_token` (B4) resolves the
+    /// plan's `Bearer` `token_env`; every other name reads the process
+    /// environment. A token for a plan whose auth is not `Bearer` is unused.
+    pub fn for_run(filename: String, auth: Auth, backup_token: Option<&str>) -> Self {
+        let mut overrides = std::collections::HashMap::new();
+        if let (Some(token), Auth::Bearer { token_env }) = (backup_token, &auth) {
+            overrides.insert(token_env.clone(), token.to_string());
+        }
+        Self {
+            filename,
+            auth,
+            overrides,
         }
     }
 
@@ -1315,7 +1369,11 @@ pub async fn handle_backup(
         );
     }
 
-    let env = PlanEnv::from_process(filename, data.plan.auth().clone());
+    let env = PlanEnv::for_run(
+        filename,
+        data.plan.auth().clone(),
+        data.backup_token.as_deref(),
+    );
 
     let client = reqwest::Client::new();
     let report = match &data.plan {
@@ -1355,7 +1413,13 @@ pub async fn handle_backup(
             result.result = Some(body);
         }
         Some(message) => {
-            let (redacted, _) = redact_message(message, true);
+            // The per-run token must never reach the report, even if an
+            // error echoed it.
+            let message = match &data.backup_token {
+                Some(token) => message.replace(token.as_str(), "[REDACTED]"),
+                None => message.clone(),
+            };
+            let (redacted, _) = redact_message(&message, true);
             // Stacker's run lifecycle reads `result.error` when marking the
             // backup_run failed, so the redacted message goes in the body too.
             body["error"] = json!(redacted);

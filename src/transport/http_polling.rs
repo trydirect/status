@@ -1151,6 +1151,26 @@ mod tests {
     // registry credentials — none of them may reach the logs verbatim.
 
     #[test]
+    fn redact_sensitive_values_masks_the_per_run_backup_token() {
+        // Decision B4: a `backup` command carries a short-lived storage token.
+        let payload = json!({
+            "item": {
+                "command_id": "cmd-1",
+                "type": "backup",
+                "parameters": {
+                    "action": "dump",
+                    "run_id": 7,
+                    "backup_token": "eyJ-per-run-storage-token",
+                    "plan": {"upload": {"auth": {"type": "bearer", "token_env": "BACKUP_TOKEN"}}}
+                }
+            }
+        });
+        let shown = redact_sensitive_values(&payload).to_string();
+        assert!(!shown.contains("eyJ-per-run-storage-token"), "{shown}");
+        assert!(shown.contains("BACKUP_TOKEN"), "{shown}");
+    }
+
+    #[test]
     fn redact_sensitive_values_masks_secret_bearing_fields() {
         let payload = json!({
             "item": {
