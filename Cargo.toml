@@ -1,6 +1,6 @@
 [package]
 name = "status-panel"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 description = "Self-hosted status page with uptime monitoring, incident dashboards and a probe agent for Docker stacks"
 license = "MIT OR Apache-2.0"
@@ -25,6 +25,10 @@ exclude = [
     "development.md*",
     "TODO.md",
     "BUGS.md",
+    # Repository-only guard: include_str!s Dockerfile.prod and walks src/,
+    # neither of which ships in the package (review on #159: a packaged-crate
+    # `cargo test` must compile).
+    "tests/config_contract.rs",
 ]
 
 [features]
@@ -101,3 +105,4 @@ mockito = "1"
 tower = "0.5"
 http-body-util = "0.1"
 hyper = "1"
+jsonschema = "0.65.0"

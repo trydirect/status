@@ -39,9 +39,11 @@ impl NpmConfig {
     }
 
     pub fn from_env() -> Option<Self> {
-        let host = std::env::var("NPM_HOST").ok()?;
-        let email = std::env::var("NPM_EMAIL").ok()?;
-        let password = std::env::var("NPM_PASSWORD").ok()?;
+        // Blank means unset (provided config is blanked by bake; see
+        // `utils::env`) — an empty password must not send empty credentials.
+        let host = crate::utils::env::env_nonblank("NPM_HOST")?;
+        let email = crate::utils::env::env_nonblank("NPM_EMAIL")?;
+        let password = crate::utils::env::env_nonblank("NPM_PASSWORD")?;
         Some(Self::new(host, email, password))
     }
 }

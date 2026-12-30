@@ -184,8 +184,19 @@ this gap explicitly; do not silently claim verification.
 | `BACKUP_TOKEN` | bearer token when `auth: bearer` |
 | `$BACKUP_FILENAME` | not an env var — agent-derived: the archive filename generated for this run (e.g. `run-<run_id>-<utc timestamp>`), resolvable in headers/fields |
 
-Provisioning of these (Vault → agent env) is handled on the Stacker side; the agent just
-reads them from its environment.
+**Decision B4 (2026-12-29, `config/PLAN-backups.md`): per-run token in the command.**
+Stacker no longer expects storage credentials in the agent's environment. For every
+dump/restore it mints a short-lived access token itself and sends it as
+`backup_token` in the command; the plan's auth is `{"type":"bearer","token_env":"BACKUP_TOKEN"}`.
+The agent resolves that `token_env` to the command's `backup_token` for this run only
+(`PlanEnv::for_run`; it wins over a `BACKUP_TOKEN` in the process env), keeps it in
+memory, masks it in `Debug`, and strips it from any error before the report. Stacker
+scrubs `backup_token` from the stored command once it is final.
+Why: the customer's server is the least trusted place - a leak costs a token that
+expires in hours for one account, not standing access to the backups; rotation happens
+in Stacker/Vault/ZITADEL without touching servers; no channel to write agent env is
+needed. `BACKUP_CLIENT_ID`/`BACKUP_CLIENT_SECRET` in the agent env remain supported for
+`client_credentials` plans but are no longer provisioned.
 
 ## Testing
 

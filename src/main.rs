@@ -296,6 +296,10 @@ async fn main() -> Result<()> {
 
     // Load environment variables from .env if present
     let _ = dotenv();
+    // `provided` config is blanked by bake; a blank value must mean "not set"
+    // (review on trydirect/status#159, #160) — normalize before anything
+    // reads the environment.
+    utils::env::sanitize_provided_env();
     utils::logging::init();
 
     let args = AppCli::parse();

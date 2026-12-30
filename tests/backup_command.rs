@@ -425,3 +425,124 @@ async fn restore_with_a_failing_download_reports_failure() {
         .unwrap_or("")
         .contains("download rejected"));
 }
+
+// ---------------------------------------------------------------------------
+// Per-run token from the command (decision B4, config/PLAN-backups.md)
+// ---------------------------------------------------------------------------
+
+fn bearer_upload(url: &str) -> Value {
+    json!({
+        "url": url,
+        "body": {
+            "type": "multipart",
+            "file_field": "file",
+            "fields": [{"name": "device_id", "value": "$AGENT_ID"}]
+        },
+        "auth": {"type": "bearer", "token_env": "BACKUP_TOKEN"},
+        "headers": []
+    })
+}
+
+#[tokio::test]
+async fn dump_authenticates_with_the_per_run_token_from_the_command() {
+    let _guard = env_lock().await;
+    set_env("AGENT_ID", "agent-9");
+    // A stale value in the process env must lose to the command's token.
+    set_env("BACKUP_TOKEN", "stale-env-token");
+
+    let mut server = mockito::Server::new_async().await;
+    let upload_mock = server
+        .mock("POST", "/upload")
+        .match_header("authorization", "Bearer run-token-from-stacker")
+        .with_status(200)
+        .with_body(r#"{"file_id":"f-77"}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let mut params = dump_params(
+        vec!["printf", "hello-archive"],
+        bearer_upload(&format!("{}/upload", server.url())),
+    );
+    params["backup_token"] = json!("run-token-from-stacker");
+    let cmd = parse_backup(params);
+    let result = backup::handle_backup(&agent_command(json!({})), &cmd)
+        .await
+        .unwrap();
+    std::env::remove_var("BACKUP_TOKEN");
+
+    upload_mock.assert_async().await;
+    assert_eq!(result.status, "success", "{:?}", result.error);
+    assert_eq!(result.result.expect("body")["remote_file_id"], "f-77");
+}
+
+#[tokio::test]
+async fn restore_authenticates_with_the_per_run_token_from_the_command() {
+    let _guard = env_lock().await;
+    std::env::remove_var("BACKUP_TOKEN");
+
+    let mut server = mockito::Server::new_async().await;
+    let download_mock = server
+        .mock("GET", "/upload/files/f-1")
+        .match_header("authorization", "Bearer run-token-restore")
+        .with_status(200)
+        .with_body("RESTORED")
+        .expect(1)
+        .create_async()
+        .await;
+
+    let params = json!({
+        "action": "restore",
+        "run_id": 7,
+        "timeout": 60,
+        "backup_token": "run-token-restore",
+        "plan": {
+            "argv": ["cat"],
+            "download": {
+                "url": format!("{}/upload/files/f-1", server.url()),
+                "auth": {"type": "bearer", "token_env": "BACKUP_TOKEN"},
+                "headers": []
+            }
+        }
+    });
+    let cmd = parse_backup(params);
+    let result = backup::handle_backup(&agent_command(json!({})), &cmd)
+        .await
+        .unwrap();
+
+    download_mock.assert_async().await;
+    assert_eq!(result.status, "success", "{:?}", result.error);
+}
+
+#[tokio::test]
+async fn the_per_run_token_never_shows_in_debug_or_in_a_failure_report() {
+    let _guard = env_lock().await;
+    set_env("AGENT_ID", "agent-9");
+
+    let mut server = mockito::Server::new_async().await;
+    let upload_mock = server
+        .mock("POST", "/upload")
+        .with_status(401)
+        .with_body("rejected token run-token-secret-value")
+        .create_async()
+        .await;
+
+    let mut params = dump_params(
+        vec!["printf", "hello-archive"],
+        bearer_upload(&format!("{}/upload", server.url())),
+    );
+    params["backup_token"] = json!("run-token-secret-value");
+    let cmd = parse_backup(params);
+    assert!(!format!("{:?}", cmd).contains("run-token-secret-value"));
+
+    let result = backup::handle_backup(&agent_command(json!({})), &cmd)
+        .await
+        .unwrap();
+    upload_mock.assert_async().await;
+    assert_ne!(result.status, "success");
+    let report = serde_json::to_string(&result).unwrap();
+    assert!(
+        !report.contains("run-token-secret-value"),
+        "token leaked into the report: {report}"
+    );
+}
