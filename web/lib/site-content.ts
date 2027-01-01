@@ -57,6 +57,24 @@ export const statusFeatures: StatusFeature[] = [
     description:
       "Check releases, download verified binaries over HTTPS, apply updates, and roll back when an upgrade does not behave.",
   },
+  {
+    label: "Backups",
+    title: "Database and volume backups",
+    description:
+      "Dump Postgres, MySQL, MongoDB or a volume inside the container and stream the archive to storage with a short-lived per-run token from Stacker; restore streams a chosen run back. Scheduled with stacker backup.",
+  },
+  {
+    label: "Releases",
+    title: "Build and release from git",
+    description:
+      "Build one commit with the build files Stacker supplies and switch over only when the new version is healthy; otherwise the previous image keeps running. Release secrets never enter the build context.",
+  },
+  {
+    label: "Deploy",
+    title: "Safe app updates",
+    description:
+      "An app update pulls the new image first: if the pull fails, the running container is kept and the command reports the image, instead of leaving the app down.",
+  },
 ];
 
 export const cliExamples: CliExample[] = [

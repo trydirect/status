@@ -1,3 +1,4 @@
+import Image from "next/image";
 import Link from "next/link";
 import { CliExamples } from "@/components/CliExamples";
 import { DeploymentTimeline } from "@/components/DeploymentTimeline";
@@ -12,8 +13,14 @@ export default function Home() {
         <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_left,_rgba(56,189,248,0.22),_transparent_32rem),radial-gradient(circle_at_bottom_right,_rgba(34,197,94,0.18),_transparent_28rem)]" />
         <div className="relative mx-auto flex min-h-[720px] max-w-7xl flex-col px-6 py-8 sm:px-8 lg:px-12">
           <nav className="flex items-center justify-between" aria-label="Primary">
-            <Link href="/" className="text-lg font-semibold tracking-tight">
-              Status Panel
+            <Link href="/" aria-label="Status Panel home">
+              <Image
+                src="/status-logo-light.svg"
+                alt="Status Panel"
+                width={120}
+                height={36}
+                priority
+              />
             </Link>
             <div className="flex items-center gap-4 text-sm text-slate-300">
               <a href="#features" className="hover:text-white">
@@ -31,7 +38,8 @@ export default function Home() {
           <div className="grid flex-1 items-center gap-12 py-24 lg:grid-cols-[1.08fr_0.92fr]">
             <div>
               <p className="mb-5 inline-flex rounded-full border border-sky-300/30 bg-white/10 px-4 py-2 text-sm font-medium text-sky-100">
-                Lightweight infrastructure agent for Stacker-managed servers
+                v0.2.4 &middot; Lightweight infrastructure agent for
+                Stacker-managed servers
               </p>
               <h1 className="max-w-4xl text-5xl font-semibold tracking-tight sm:text-6xl lg:text-7xl">
                 Operate containers, metrics, logs, and deployments from one
@@ -40,8 +48,8 @@ export default function Home() {
               <p className="mt-8 max-w-2xl text-lg leading-8 text-slate-300">
                 Status Panel is a single-binary operations agent for health
                 checks, Docker/container management, system metrics, signed
-                remote commands, Vault-backed configuration, and Stacker
-                deployment workflows.
+                remote commands, Vault-backed configuration, database backups,
+                and Stacker deployment and release workflows.
               </p>
               <div className="mt-10 flex flex-col gap-4 sm:flex-row">
                 <Link
